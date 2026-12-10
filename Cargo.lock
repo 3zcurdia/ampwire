@@ -1250,6 +1250,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "getset"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6cf442baaabe4213ce7d1239afc26c039180b6456da2cededa316ae2c8a77a77"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "ghash"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1291,6 +1302,12 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
+name = "hex-literal"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e712f64ec3850b98572bffac52e2c6f282b29fe6c5fa6d42334b30be438d95c1"
 
 [[package]]
 name = "hkdf"
@@ -3476,9 +3493,9 @@ checksum = "149309498a5f7334b12ddae0cad8aba81ce785fe91755068867e017cf98fee46"
 
 [[package]]
 name = "smb"
-version = "0.12.3"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee7eed9de51a35a41e2643c6e74ada18b5921f5710a3df120858ed4208abe896"
+checksum = "3c02c4f71da43529795ce7fdf7157eafbfb4dec6c3ec045d15d3fd5e91e2ce58"
 dependencies = [
  "aead",
  "aes",
@@ -3487,6 +3504,7 @@ dependencies = [
  "ccm",
  "cmac",
  "crypto-common 0.2.2",
+ "getset",
  "hmac",
  "kbkdf",
  "log",
@@ -3509,9 +3527,9 @@ dependencies = [
 
 [[package]]
 name = "smb-dtyp"
-version = "0.12.3"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06e694dd9cac587993e07f4a74a193579bea345993683a2823fceecb029e45be"
+checksum = "e73443ef4bef25434f46a28e7bb389e7255a5b30b31b692dd7173e35645a7f9d"
 dependencies = [
  "binrw",
  "modular-bitfield",
@@ -3523,9 +3541,9 @@ dependencies = [
 
 [[package]]
 name = "smb-dtyp-derive"
-version = "0.12.3"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6835c28742b257ccb3fdb49628ef1c7f6f10b95d560bb7246b07c8bf7802de0"
+checksum = "8439dab6803aa70fdc6cca51c0568c447273da72234625175f682a880411da2a"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3534,9 +3552,9 @@ dependencies = [
 
 [[package]]
 name = "smb-fscc"
-version = "0.12.3"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2ebcec94325fe70d27bdbb6da730aef4c2c704740b5183d7ffeb0f9ac265d32"
+checksum = "e54e9bc1adb1d337e3699a8996c2b8032f2cb1150794e50090dbbc9f7957c423"
 dependencies = [
  "binrw",
  "modular-bitfield",
@@ -3548,11 +3566,12 @@ dependencies = [
 
 [[package]]
 name = "smb-msg"
-version = "0.12.3"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "30a40b3b43e1f75ecee8fe649088edb9da0a1d8866d1d7a0b580e16c44608699"
+checksum = "7ee4976d3828a43f5ec715df36c313d2eed035f65855973a9e6b24b3f90bad37"
 dependencies = [
  "binrw",
+ "hex-literal",
  "modular-bitfield",
  "pastey",
  "smb-dtyp",
@@ -3564,9 +3583,9 @@ dependencies = [
 
 [[package]]
 name = "smb-msg-derive"
-version = "0.12.3"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "105f934ff9ec22585a9ca4c53bb806c2abcb5a541a89930030eee759cb856421"
+checksum = "52a407d0920c7d06b1c2f22e9a8ad10c180b0997fe40222ddb8a026fa2759025"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3575,9 +3594,9 @@ dependencies = [
 
 [[package]]
 name = "smb-rpc"
-version = "0.12.3"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c20806507932ec15f7b73868224ab5757bb56201accc53753a4c157dbe88d4a"
+checksum = "56cc1c093a2e2d009e07c7ffb540bc35f27917af009ab9800b1c76d8d82424ae"
 dependencies = [
  "binrw",
  "maybe-async",
@@ -3590,9 +3609,9 @@ dependencies = [
 
 [[package]]
 name = "smb-transport"
-version = "0.12.3"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d8c4fcb576298b46d8f4730155cc95d31b282366dfc930dd3172582cb3ef08c"
+checksum = "df620350ca549e5e947adace32d5db3151202daff24aadee7106a18b7b1039fb"
 dependencies = [
  "binrw",
  "log",
