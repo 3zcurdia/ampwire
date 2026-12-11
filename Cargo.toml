@@ -21,7 +21,7 @@ symphonia = { version = "0.6.1", features = ["mp3", "isomp4", "aac", "alac", "fl
 toml = "1.2"
 toml_edit = "0.25"
 unicode-width = "0.2"
-walkdir = "2.5.0"
+walkdir = "3.0.0"
 ureq = "3.5.0"
 serde_json = "1.0.154"
 smb = { version = "0.12.1", default-features = false, features = ["multi_threaded", "sign", "encrypt"] }
