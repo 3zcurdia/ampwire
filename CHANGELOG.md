@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-11
+
+### Changed
+- Dependency updates: `lofty` 0.26, `serde_json` 1.0.157, `smb` 0.13.0,
+  `ureq` 3.6.0 and `walkdir` 3.0.0. No user-facing changes.
+
 ## [0.1.2] - 2026-11-02
 
 ### Changed
@@ -104,7 +110,8 @@ playback — local files, Jellyfin streaming and native SMB shares.
   server-sorted by `AlbumArtist, Album, ParentIndexNumber, IndexNumber,
   SortName`.
 
-[Unreleased]: https://github.com/3zcurdia/ampwire/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/3zcurdia/ampwire/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/3zcurdia/ampwire/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/3zcurdia/ampwire/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/3zcurdia/ampwire/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/3zcurdia/ampwire/releases/tag/v0.1.0
