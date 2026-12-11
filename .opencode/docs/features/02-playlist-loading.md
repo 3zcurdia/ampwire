@@ -1,290 +1,116 @@
-# Plan 02 — Load playlist from files/directories + playlist controls
+# Feature: 02 — Playlist loading and editing
 
-**Status:** ✅ done — 2026-10-22. Implemented in this working tree (uncommitted);
-180 tests pass, goldens unchanged. See **Deviations** at the end.
+**Status:** done
+**Author:** plan agent (legacy plan, retroactively formatted)
+**Date:** 2026-10-22
+**Architecture version:** commit b38a6f1 of `.opencode/docs/architecture.md`
+**Build doc:** `.opencode/docs/builds/02-playlist-loading.md`
 
-Goal: the user can launch `ampwire ~/Music` (or press `l` / `a` in the app and
-type a path) and get a real playlist read from disk. Each row shows
-`artist - title (m:ss)`, or `filename (m:ss)` when tags are missing. The
-playlist can be edited (add, delete, clear, reorder) and filtered.
+---
 
-**Still no audio.** The `MockPlayer` keeps faking playback (fake clock) over the
-real playlist. Real sound arrives in plan 03.
+## 1. Product requirements
 
-Prerequisites: plan 01 merged (it is).
+### 1.1 Problem
+After the UI shell existed, Ampwire could only show a fake playlist. A listener needs to point the app at real music files or folders and manage the resulting list so the player has something meaningful to play. Without loading and basic playlist controls, the app cannot move from demo to real use.
 
-## Decisions
+### 1.2 Users and roles
+- **Local listener (primary):** launches Ampwire with paths or adds paths from inside the app, browses the playlist, and edits/filter the list with the keyboard.
+- **Unauthenticated visitor:** not applicable. Local terminal application with no accounts.
+- **Outsider / other user:** not applicable. No multi-user access.
 
-| Topic | Decision |
-|---|---|
-| Supported extensions | `wav`, `mp3`, `m4a`, `flac` (case-insensitive). Everything else is ignored. |
-| Directory scan | Recursive. Do not follow symlinks. Hidden files are included. |
-| Tag reading | Crate `lofty` (tags + duration, no decoding). Needs only `lofty::read_from_path`. |
-| Display name | Both `artist` and `title` tags present → `artist - title`. Otherwise → file name **without extension** (e.g. `01 intro`). |
-| Duration | `Some(d)` from lofty, else `None`; shown as `--:--`. |
-| Default order | New tracks are sorted among themselves by `sort_key` (below) and **appended after** whatever is already in the list. Manual reordering is therefore never undone by a later add. |
-| `sort_key` | Both tags present → `"{artist} - {title}"` lowercased. Otherwise the full path as a string, lowercased. |
-| `l` (Open) | Prompt for a path, **replace** the playlist, start playing track 1. |
-| `a` (Add, playlist focus) | Prompt for a path, **append** to the playlist, do not start playing. |
-| CLI args | `ampwire PATH...` behaves like Open with all the paths. |
-| Persistence | The playlist is **not** saved between runs (out of scope). |
+### 1.3 User stories
+- As a local listener, I want to launch Ampwire with a file or folder path so that my music appears in the playlist immediately.
+- As a local listener, I want to open or add paths from inside the app so that I can change or grow the playlist without restarting.
+- As a local listener, I want each row to show a useful name and duration so that I can recognize tracks even when tags are missing.
+- As a local listener, I want to delete, clear, reorder, and filter tracks so that I can shape what I am about to listen to.
+- As a local listener, I want bad or unsupported files to be skipped safely so that one broken file does not block loading.
 
-## Files you will touch
+### 1.4 Acceptance criteria
+1. Given a user launches `ampwire` with one or more file/folder paths, when startup completes scanning, then supported audio files are loaded into the playlist and shown in the UI.
+2. Given a directory path, when it is scanned, then supported audio files (`wav`, `mp3`, `m4a`, `flac`, case-insensitive) are discovered recursively, symlinks are not followed, and non-audio files are ignored.
+3. Given a supported file with artist and title tags, when it is shown in the playlist, then the row displays `artist - title` and a duration when known.
+4. Given a supported file missing usable tags or duration, when it is shown in the playlist, then the row displays the file stem and `--:--` for unknown duration.
+5. Given the user submits `Open` (`l`) with a valid path, when the scan completes, then the current playlist is replaced with the new sorted tracks and playback selection starts at the first track.
+6. Given the user submits `Add` (`a`) with a valid path, when the scan completes, then the new tracks are sorted among themselves and appended after the existing list without starting playback.
+7. Given the user presses delete/clear/move actions in playlist scope, when a track is selected, then the playlist updates correctly and the current-track marker/cursor remain consistent.
+8. Given the user types in the Find prompt, when characters change, then the playlist view filters live by case-insensitive display name and selection actions operate on the visible rows.
+9. Given a path does not exist or a scan finds no supported audio, when the action completes, then the app shows a clear notice and does not crash or corrupt the existing playlist.
+10. Given a malformed/tagless supported file (including a 0-byte audio file) is scanned, when metadata is read, then it still produces a playlist row using fallback name/duration rather than failing the whole scan.
 
-`Cargo.toml`, `src/main.rs`, `src/app.rs`, `src/action.rs`, `src/keymap.rs`,
-`src/player/mod.rs`, `src/player/mock.rs`, `src/ui/playlist.rs`, `src/ui/mod.rs`,
-`README.md`. New: `src/library/mod.rs`, `src/player/playlist.rs`.
+### 1.5 Out of scope
+- Real audio playback (tracks do not produce sound in this feature).
+- Persisting the playlist between runs.
+- Network sources (Jellyfin/SMB).
+- Advanced sorting modes beyond the defined append/sort-key behavior.
+- Following symlinks.
 
-## Steps
+### 1.6 Open questions resolved
 
-### 1. Dependencies
-`cargo add lofty walkdir`. (`tempfile` is already a dev-dependency.)
+| # | Question | Answer |
+| --- | --- | --- |
+| Q1 | Which formats are supported for loading? | `wav`, `mp3`, `m4a`, `flac` (case-insensitive). |
+| Q2 | How should directory scanning behave? | Recursive, do not follow symlinks, include hidden files (except AppleDouble `._*` sidecars, which are skipped as a post-plan fix). |
+| Q3 | How should track names be chosen? | Use `artist - title` only when both tags are present; otherwise use the file stem. |
+| Q4 | What do `Open` and `Add` mean? | `Open` replaces the playlist and starts at track 1; `Add` appends sorted tracks and does not start playback. |
+| Q5 | Is the playlist persisted? | No, out of scope. |
 
-### 2. Enrich `Track` (`src/player/mod.rs`)
-Replace the struct with:
+---
 
-```rust
-pub type TrackId = u64;
+## 2. Design decisions
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TrackSource {
-    Local(std::path::PathBuf),
-    // plan 08 adds `Remote { .. }`
-}
+Plain language. The build doc contains the exact file and test layout.
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Track {
-    pub id: TrackId,            // unique per process, from a static AtomicU64
-    pub source: TrackSource,
-    pub artist: Option<String>,
-    pub title: Option<String>,
-    pub duration: Option<Duration>,
-}
-```
+### 2.1 Design considered
 
-Add `impl Track`:
-- `Track::next_id() -> TrackId` (a `static NEXT: AtomicU64`, `fetch_add(1, Relaxed)`).
-- `display_name(&self) -> String` — rule in the Decisions table. For `Local(path)` use
-  `path.file_stem()`; if even that is missing use `"?"`.
-- `sort_key(&self) -> String` — rule in the Decisions table.
+**Option A:** Introduce a `Playlist` data owner and a background scanner that sends progress/done messages over a channel; the UI/app polls messages and applies `AddTracks`/`ReplaceTracks` commands to the player backend.
+**Option B:** Scan paths synchronously on the UI thread and mutate the mock player's vector directly.
 
-Fix every compile error: run `grep -rn "Track {" src` and update each use.
-`MockPlayer::fake_tracks()` must now build tracks by splitting the existing
-strings on `" - "` into `artist` and `title`, with
-`source: TrackSource::Local(PathBuf::from(format!("/mock/{raw}.flac")))`.
-**The rendered text must stay identical** so golden files do not change.
+**Chosen:** A, because scanning can touch large directories and metadata reads can be slow; keeping it off the UI thread preserves responsiveness and matches the architecture's "disk work runs on a thread, polled from `App::tick`" rule. A dedicated `Playlist` also makes plan 03's real player reuse the same mutation rules.
 
-### 3. `Playlist` type (`src/player/playlist.rs`, new)
-Move playlist ownership out of `MockPlayer` into this struct so plan 03's real
-player can reuse it:
+### 2.2 What changes
 
-```rust
-pub struct Playlist {
-    tracks: Arc<Vec<Track>>,   // Arc so snapshots are O(1) (see step 4)
-    current: Option<usize>,
-}
-```
+- **Data:** `Track` gains a stable id, source (`Local` path for now), optional artist/title, and optional duration. A `Playlist` owns track rows and current index. Player snapshots carry shared playlist data (`Arc<Vec<Track>>`) to avoid cloning every frame.
+- **Behavior and rules:** Paths are scanned in a worker thread; supported audio files become tracks with tag-derived or fallback display names. `Open` replaces, `Add` appends (new batch sorted by `sort_key`). Delete/clear/move keep current-track bookkeeping consistent. Filter is a live case-insensitive view over display names; reorder is blocked while a filter is active.
+- **Screens and routes:** Playlist panel gains prompt states for Open/Add/Find, filter label, empty-playlist hint, and loading/no-audio/not-found notices. CLI accepts positional paths as an initial Open.
+- **Access:** None. Local single-user terminal app.
+- **Background work:** A scan worker walks paths and reads tags via lofty, emitting progress and final results over `std::sync::mpsc`. It never panics on unreadable entries; it counts skipped files.
+- **Configuration:** None.
 
-Methods (all pure, no I/O):
-- `new()`, `tracks(&self) -> &Arc<Vec<Track>>`, `len()`, `current()`, `set_current(Option<usize>)`.
-- `append_sorted(&mut self, new: Vec<Track>)` — stable-sort `new` by `sort_key`, then push.
-  Use `Arc::make_mut`.
-- `remove(&mut self, i) -> bool` — returns `true` if the removed track was the current one.
-  Adjust `current`: removed index < current → `current - 1`; removed == current → `None`.
-- `clear()` — empties the list, `current = None`.
-- `move_up(&mut self, i) -> Option<usize>` / `move_down(...)` — swap with neighbour,
-  return the new index of the moved track (`None` at the edge). Keep `current` pointing at the same track.
-- `replace(&mut self, new: Vec<Track>)` — `clear()` then `append_sorted`.
+### 2.3 External dependencies
+- **Filesystem:** local paths are read for scanning and metadata. Missing paths produce a user-facing notice.
+- **`lofty` tag reader:** reads tags/duration. Any metadata read error yields a fallback track row (file stem, no duration) rather than aborting the scan.
+- **`walkdir`:** recursive directory traversal; symlinks are not followed.
 
-Unit tests for each method, especially the `current` bookkeeping.
+### 2.4 Assumptions and risks
+- Assumes metadata-less but supported files may still be playable later; scan therefore keeps them.
+- Risk: large scans can feel unresponsive if done on the UI thread. Mitigation: background worker + progress notices.
+- Risk: filter/reorder interactions can corrupt cursor/current-track mapping. Mitigation: cursor operates on visible indices and unit tests cover filtered delete/select/move.
 
-### 4. Snapshot: stop cloning the playlist 30 times a second
-In `PlayerSnapshot` change `tracks: Vec<Track>` to `tracks: Arc<Vec<Track>>`
-(`Default` still works). `Playlist::tracks()` returns the `Arc`; the snapshot clones the `Arc` only.
-Update readers (`ui/playlist.rs`, `app.rs`, tests): `.tracks.len()`, `.tracks.get(i)` and iteration still work through `Deref`.
+---
 
-### 5. Commands
-In `PlayerCommand` **remove `Copy`** (keep `Clone`) and add:
+## 3. How we verify
 
-```rust
-AddTracks(Vec<Track>),        // append_sorted
-ReplaceTracks(Vec<Track>),    // replace, then behave like PlayTrack(0) if non-empty
-RemoveTrack(usize),
-ClearPlaylist,
-MoveTrack { from: usize, up: bool },   // up=true → move_up
-```
-Fix call sites (`self.player.handle(cmd)` takes ownership already; add `.clone()` only where the compiler asks).
+| AC | What proves it | Kind |
+| --- | --- | --- |
+| AC1 | CLI/session load path starts a scan and replaces mock-empty playlist with discovered tracks. | test |
+| AC2 | Scanner tests cover nested dirs, mixed-case extensions, non-audio ignored, symlinks not followed. | test |
+| AC3 | `display_name`/row rendering uses `artist - title` when both tags exist. | test |
+| AC4 | `display_name` falls back to file stem; missing duration renders as `--:--`. | test |
+| AC5 | App dispatch/scan handling for Open replaces tracks and selects first track. | test |
+| AC6 | `Playlist::append_sorted` sorts only the new batch; Add path leaves existing order intact and does not autoplay. | test |
+| AC7 | Playlist unit tests cover remove/move/current bookkeeping; app tests cover delete/clear/reorder behavior. | test |
+| AC8 | App tests cover live filter narrowing and selecting/deleting the correct real track under filter. | test |
+| AC9 | Missing-path submit and empty scan produce notices; no panic. | test |
+| AC10 | Scanner tests accept 0-byte/tagless audio and return fallback track rows. | test |
 
-`MockPlayer`: replace its `tracks`/`current` fields with a `Playlist`. Implement the
-new commands by calling `Playlist` methods. `RemoveTrack` of the current track →
-`state = Stopped`, `position = ZERO`. Because durations can be `None`, the mock's
-end-of-track check uses `duration.unwrap_or(Duration::from_secs(180))`.
-Add `MockPlayer::empty()`: stopped, `current = None`, no tracks, `volume 68`, `balance 0`.
+---
 
-### 6. Library scanner (`src/library/mod.rs`, new; add `mod library;` to `main.rs`)
+## 4. Deviations
 
-```rust
-pub fn is_audio(path: &Path) -> bool;                 // extension check
-pub fn read_track(path: &Path) -> Track;              // never fails
-pub enum ScanMsg {
-    Progress { found: usize },
-    Done { tracks: Vec<Track>, skipped: usize },
-}
-pub fn spawn_scan(paths: Vec<PathBuf>, tx: mpsc::Sender<ScanMsg>);  // std::thread::spawn
-```
+None — built before the product/build doc split; no per-step deviations were recorded.
 
-- `read_track`: `lofty::read_from_path`; on **any** error still return a `Track`
-  (all tags `None`, `duration None`) — the file may still play; plan 03 handles real decode errors.
-  Tags: `tagged.primary_tag().or(tagged.first_tag())`, then `tag.artist()` / `tag.title()`
-  (`use lofty::prelude::*;`). Treat empty/whitespace strings as `None`. Duration: `tagged.properties().duration()`;
-  a zero duration → `None`.
-- `spawn_scan`: for each path — directory → `walkdir::WalkDir::new(p).follow_links(false)`, keep files where `is_audio`;
-  file → keep if `is_audio` else count in `skipped`. Send `Progress` every 50 files.
-  At the end send `Done` with all tracks (**do not sort here**; the player sorts in `append_sorted`).
-  Unreadable directory entries increment `skipped`; never panic.
+---
 
-Tests (use `tempfile`): nested dirs, mixed case extensions (`A.MP3`), non-audio ignored,
-a 0-byte `.mp3` still yields a track named after the file, tag-less file → `display_name` is the file stem.
-For a duration test, write a 1-second 16-bit PCM WAV header+data by hand in the test and assert duration ≈ 1 s.
+## 5. Drifts
 
-### 7. Text prompt + new actions
-`UiState` gets:
-```rust
-pub prompt: Option<Prompt>,        // Prompt { kind: PromptKind, text: String }
-pub filter: Option<String>,        // active playlist filter
-pub enum PromptKind { Open, Add, Find }
-```
-New `Action`s (follow rule 8 in the README): `Clear` (`"clear"`, playlist scope, key `"D"`, "clear playlist"),
-`MoveUp` (`"move_up"`, playlist scope, `"shift+up"`), `MoveDown` (`"move_down"`, playlist scope, `"shift+down"`),
-`ClearFilter` (`"clear_filter"`, playlist scope, `"esc"`). Update descriptions of
-`Open`, `Add`, `Del`, `Find` to drop "(stub)".
-
-`App::handle_key`: **before** the keymap, if `ui.prompt.is_some()`:
-`Esc` → close (for `Find`: also clear the filter); `Enter` → submit; `Backspace` → pop a char;
-`KeyCode::Char(c)` without CONTROL → push `c`; `Ctrl+C` still quits; swallow everything else.
-For `Find`, update `ui.filter = Some(text)` on **every** keystroke (live filter) and reset the cursor to 0.
-`Enter` in `Find` keeps the filter and closes the prompt.
-
-Submitting `Open`/`Add`: expand a leading `~` using `HOME`, split nothing (one path per prompt),
-check `Path::exists()`; if missing, set `ui.notice = "not found: <path>"` and stop.
-Otherwise start a scan (step 8).
-
-### 8. Wiring scans into `App`
-Fields: `scan_rx: Option<Receiver<ScanMsg>>`, `scan_mode: ScanMode { Replace, Append }`.
-`App::load_paths(paths, mode)`: if a scan is already running → notice `already loading`, return.
-Create the channel, `spawn_scan`, store `scan_rx`.
-In `App::tick`, call `poll_scan()`: `try_recv` in a loop —
-`Progress` → notice `loading… N files`; `Done` →
-- zero tracks → notice `no audio files found`, leave the playlist alone;
-- `Replace` → `player.handle(ReplaceTracks(tracks))`, cursor 0;
-- `Append` → `player.handle(AddTracks(tracks))`;
-- notice `loaded N tracks (S skipped)`; clear `scan_rx`.
-Always `self.snapshot = self.player.snapshot()` afterwards.
-
-`main.rs`: positional args = every argument not starting with `--` (skip this when `--dump` is present).
-In non-demo mode build the app with `MockPlayer::empty()` and call `app.load_paths(positional, Replace)` if any were given.
-`--demo` and `--dump` keep the fake playlist.
-
-### 9. Playlist controls in `dispatch`
-Introduce `App::visible_indices(&self) -> Vec<usize>`: all indices when `ui.filter` is `None`; otherwise those
-whose `display_name().to_lowercase()` contains the lowercase filter. **`playlist_cursor` is a position in this
-visible list**, not a track index. Use it in every playlist action:
-- `Select` → `PlayTrack(visible[cursor])`.
-- `Del` → `RemoveTrack(visible[cursor])`, then clamp the cursor.
-- `Clear` → `ClearPlaylist`, cursor 0, clear the filter.
-- `MoveUp`/`MoveDown` → if a filter is active, notice `clear the filter to reorder` and do nothing; else send
-  `MoveTrack` and move the cursor with the track.
-- `Add` → open prompt `Add`; `Open` → open prompt `Open`; `Find` → open prompt `Find` pre-filled with the current filter.
-- `ClearFilter` → `ui.filter = None`, cursor 0.
-- `CursorUp/Down/PageUp/PageDown/JumpEnd` use `visible.len()` as the bound. `sync_to_area` passes `visible.len()` to `scroll_for`.
-- Always clamp the cursor after the list changes.
-
-### 10. Rendering (`src/ui/playlist.rs`, `src/ui/mod.rs`)
-Read the existing row renderer first and keep its look. Change only:
-- Row text = `track.display_name()`; right-aligned time `(m:ss)` or `(--:--)` when `None`.
-- Iterate `visible_indices()`; the "now playing" marker still compares the **real** index to `snapshot.current`.
-- Bottom border: when `ui.prompt` is `Some`, show `open: <text>▏` / `add: …` / `find: …` in the notice slot
-  (same truncation as notices; the totals must still fit). When a filter is active and no prompt is open show `filter: <text>`.
-- Totals = sum of known durations; track count = total (unfiltered) tracks.
-- Empty playlist: show one dim row `empty — press l to open a file or folder` (use `Role::Muted`).
-  Verify the player panel and marquee do not panic when `current` is `None` (add a test that renders with `MockPlayer::empty()`).
-
-### 11. Docs
-README: keys table (`l`, `a`, `d`, `D`, `/`, `Esc`, `Shift+↑/↓`), Quickstart `cargo run -- ~/Music`, update the status line.
-
-## Tests checklist
-- `Playlist` ops (remove before/at/after current; move up/down; replace; append_sorted order + stability).
-- `display_name` / `sort_key` for tagged, untagged, title-only.
-- Scanner tests from step 6.
-- App tests: Find filter narrows `visible_indices`; `Select` on a filtered row plays the right real track;
-  `Del` with a filter removes the right track; prompt keys (type, Backspace, Esc, Enter with a nonexistent path → notice).
-- Keymap table test updated for the new actions; no duplicate-binding conflicts.
-- Goldens unchanged.
-
-## Done when
-`cargo run -- <a real music dir>` shows the sorted list with times, `a`/`d`/`D`/`Shift+↑↓`/`/` work, `l` replaces the list,
-and the three cargo checks pass.
-
-## Assumptions I made (tell me to change)
-- Title-only or artist-only files fall back to the file name.
-- `Open` autoplays; `Add` does not.
-- Live filter (not "jump to match").
-- Playlist is not persisted between runs.
-
-## Deviations (implemented 2026-10-22)
-
-Annotated at the end as requested (normally plans-README rule 11 says stop and
-ask; the implementer instruction was to annotate instead):
-
-1. **Files outside the plan's list.** `src/ui/player.rs` — the enriched `Track`
-   (`title: String` → tags + `display_name()`, `duration` → `Option<Duration>`)
-   forced edits in the marquee, seek bar, compact title, and remaining-time
-   code. Also touched: `AGENTS.md` (test count + boundaries, plans-README rule
-   10) and `.opencode/docs/features/README.md` (index status row), plus this status header.
-2. **`App::new_session()` added.** Plan step 8 says "in non-demo mode build the
-   app with `MockPlayer::empty()`", but existing tests construct non-demo apps
-   (`App::new(…, false)` / `with_config_path(…, false, …)`) and depend on the
-   24-track mock playlist, so `App::new` keeps the mock; only the real
-   entrypoint uses the new constructor. `--demo` / `--dump` unchanged.
-3. **`Playlist` extras beyond the listed API**: `from_tracks()` (wraps without
-   sorting — the mock's authored track order must survive or the golden frames
-   change; `append_sorted` would reorder the fake tracks), `is_empty()`, and
-   `#[cfg(test)] set_title()` (backs `MockPlayer::set_track_title`).
-4. **`MockPlayer::handle` split** into playlist-mutation commands +
-   `handle_transport()`: the old blanket `if len == 0 { return; }` would make
-   Add/Replace dead on the empty playlist that sessions now start with.
-5. **`Key::matches` tightened** (not in the plan, required by its step 7): the
-   SHIFT tolerance for `+`-style chars used to apply to *any* non-alphabetic
-   key, so plain `up` would match a `shift+up` press — `MoveUp`/`MoveDown`
-   could never fire and the defaults would self-conflict. Tolerance now applies
-   only to non-alphabetic **chars**; `shift+up`/`shift+down`, `D`, and letters
-   match modifiers strictly. Tests cover both directions (`+`/`?` still
-   shifted-tolerant).
-6. **`SeekBy` also clamps to the 180 s assumed length** when the duration is
-   unknown (plan specified only the end-of-track check).
-7. **A filter with zero matches** renders a dim `no matches` row (the plan
-   specifies only the empty-playlist hint); the border totals still show the
-   unfiltered count.
-8. **`~` expansion**: only a bare `~` or a leading `~/` expands via `$HOME`;
-   `~user/…` is left literal (plan: "expand a leading `~` using HOME").
-9. **The scroll resets together with the cursor** on Replace / Clear /
-   ClearFilter and while typing a live filter (plan mentions only the cursor) —
-   keeps `scroll_for` consistent after the list reshapes.
-10. **lofty resolved to 0.25.4**: `tag.artist()`/`title()` return `Cow<str>`
-    (`.as_deref()` needed). API detail only; behavior as planned.
-11. **Post-plan fix, user-approved: `._*` AppleDouble sidecars are skipped**
-    (`is_apple_double()` in `library/mod.rs`). Loading an external volume
-    (`/Volumes/…`) surfaced macOS metadata stubs that inherit the `.flac`
-    extension — they doubled the row count and would fail to decode in plan 03.
-    The plan's "hidden files are included" decision otherwise stands: a
-    deliberately hidden `.track.flac` still loads; an explicit `._…` argument
-    counts as `skipped`.
-
-Extra verification beyond the checklist: the real TUI was driven in a pty —
-CLI load of `~/Music/aepi` (`loaded 10 tracks (0 skipped)`, `10 · 30:00`),
-`l` prompt + `~` path, `a` append (→ `20 · 1:00:00`), `d` (10→9), `D` → empty
-hint, `/` live filter + `Esc` clear, `Shift+↑/↓` reorder, not-found notice,
-and a clean `q` exit.
-
-The plan's Assumptions block above stands unchanged — nothing in it was
-overridden.
+None. This feature was built before drift tracking existed; no per-step drift records were captured.

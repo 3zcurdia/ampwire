@@ -32,10 +32,11 @@ the agent.
 
 - `000` is always project setup (`000-project-setup.md` /
   `builds/000-project-setup.md`). It is never reused.
-- `001` and up are allocated when a feature is drafted. The shipped release is
-  recorded as the legacy plans `01`–`12`; `013` is the first number this
-  lifecycle allocated, and `plan-feature` takes the next unused number for a
-  request that has no outline.
+- `001` and up are allocated when a feature is drafted. The shipped release was
+  originally recorded as plans `01`–`12`; those plans have been retroactively
+  formatted into the product/build doc split (same numbers/names). `013` is the
+  first number allocated after that release, and `plan-feature` takes the next
+  unused number for a request that has no outline.
 - Numbers are three digits and padded: `001`, `013`, `100`.
 - Docs are **never deleted and never renumbered**. If a doc is replaced, it
   keeps its file and gets `Superseded by NNN-<name>.md` as the first line
@@ -98,29 +99,30 @@ These are process rules, not design rules. The design rules are
 | --- | --- | --- | --- |
 | 013 | [`013-aur-publishing.md`](013-aur-publishing.md) | outline | Publish the prepared Arch package to the AUR and drop the "coming soon" caveats. |
 
-### Shipped release — legacy plan set (read-only history)
+### Shipped release — retroactively formatted plan set
 
-These files predate this lifecycle and stay exactly as they are: they are the
-record of what was built, not plans to execute. They use two-digit numbers and
-combine product and build content. Do **not** re-implement a `✅ done` file.
+These features predate the product/build split and were shipped before it.
+Their docs were retroactively reformatted into the current product-doc/build-doc
+structure; the content is faithful to the original plans and to what was built.
+Do **not** re-implement a `done` feature.
 
-| Plan | File | Status | Feature |
-| --- | --- | --- | --- |
-| 01 | [`01-winamp-layout.md`](01-winamp-layout.md) | ✅ done | UI shell (mock player, no audio) |
-| 02 | [`02-playlist-loading.md`](02-playlist-loading.md) | ✅ done | Load files/dirs into the playlist + playlist controls |
-| 03 | [`03-audio-playback.md`](03-audio-playback.md) | ✅ done | Play wav/mp3/m4a/flac: transport, ordered/shuffle play order |
-| 04 | [`04-live-sync.md`](04-live-sync.md) | ✅ done | Real timer, seeking, FFT spectrum synced to the audio |
-| 05 | [`05-volume-balance-format.md`](05-volume-balance-format.md) | ✅ done | Volume + balance that work, format/bitrate line |
-| 06 | [`06-equalizer-dsp.md`](06-equalizer-dsp.md) | ✅ done | Real 10-band equalizer + preamp |
-| 07 | [`07-eq-presets.md`](07-eq-presets.md) | ✅ done | Presets screen with live preview |
-| 08 | [`08-jellyfin.md`](08-jellyfin.md) | ✅ done | Jellyfin server → playlist; cache / stream / stream_pure |
-| 09 | [`09-gapless.md`](09-gapless.md) | ✅ done | Gapless between same-format tracks; device/config cache |
-| 10 | [`10-samba.md`](10-samba.md) | ✅ done | Native Samba: `smb://` as a file URL |
-| 11 | *(no file)* | shipped | Release/distribution work (cargo-dist, installer, Pages site). The legacy plan index names it; it was executed without a plan file. |
-| 12 | [`12-track-order.md`](12-track-order.md) | ✅ done | Playlist order: album → disc → track, alphabetical fallback |
+| # | Product doc | Build doc | Status | Feature |
+| --- | --- | --- | --- | --- |
+| 01 | [`01-winamp-layout.md`](01-winamp-layout.md) | [`../builds/01-winamp-layout.md`](../builds/01-winamp-layout.md) | done | UI shell (mock player, no audio) |
+| 02 | [`02-playlist-loading.md`](02-playlist-loading.md) | [`../builds/02-playlist-loading.md`](../builds/02-playlist-loading.md) | done | Load files/dirs into the playlist + playlist controls |
+| 03 | [`03-audio-playback.md`](03-audio-playback.md) | [`../builds/03-audio-playback.md`](../builds/03-audio-playback.md) | done | Play wav/mp3/m4a/flac: transport, ordered/shuffle play order |
+| 04 | [`04-live-sync.md`](04-live-sync.md) | [`../builds/04-live-sync.md`](../builds/04-live-sync.md) | done | Real timer, seeking, FFT spectrum synced to the audio |
+| 05 | [`05-volume-balance-format.md`](05-volume-balance-format.md) | [`../builds/05-volume-balance-format.md`](../builds/05-volume-balance-format.md) | done | Volume + balance that work, format/bitrate line |
+| 06 | [`06-equalizer-dsp.md`](06-equalizer-dsp.md) | [`../builds/06-equalizer-dsp.md`](../builds/06-equalizer-dsp.md) | done | Real 10-band equalizer + preamp |
+| 07 | [`07-eq-presets.md`](07-eq-presets.md) | [`../builds/07-eq-presets.md`](../builds/07-eq-presets.md) | done | Presets screen with live preview |
+| 08 | [`08-jellyfin.md`](08-jellyfin.md) | [`../builds/08-jellyfin.md`](../builds/08-jellyfin.md) | done | Jellyfin server → playlist; cache / stream / stream_pure |
+| 09 | [`09-gapless.md`](09-gapless.md) | [`../builds/09-gapless.md`](../builds/09-gapless.md) | done | Gapless between same-format tracks; device/config cache |
+| 10 | [`10-samba.md`](10-samba.md) | [`../builds/10-samba.md`](../builds/10-samba.md) | done | Native Samba: `smb://` as a file URL |
+| 11 | *(no file)* | *(no file)* | shipped | Release/distribution work (cargo-dist, installer, Pages site). Named in the legacy index; executed without a plan file. |
+| 12 | [`12-track-order.md`](12-track-order.md) | [`../builds/12-track-order.md`](../builds/12-track-order.md) | done | Playlist order: album → disc → track, alphabetical fallback |
 
-The legacy files' own `**Status:**` lines remain the source of truth for them.
-The table above mirrors them; if the two disagree, the file wins.
+The product docs' `**Status:**` lines are the source of truth. The table above
+mirrors them; if the two disagree, the file wins.
 
 ## Product decisions already made (from the product Q&A)
 

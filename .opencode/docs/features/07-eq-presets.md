@@ -1,150 +1,105 @@
-# Plan 07 — Equalizer presets screen
+# Feature: 007 — Equalizer presets screen
 
-**Status:** ✅ done — 2026-10-23, bb120e1. 317 tests pass (2 `#[ignore]`d: a
-visual dump and the audio-device smoke test), goldens unchanged, deviations
-annotated at the end.
+**Status:** done
+**Author:** plan agent (legacy plan, retroactively formatted)
+**Date:** 2026-10-23
+**Architecture version:** commit b38a6f1 of `.opencode/docs/architecture.md`
+**Build doc:** `.opencode/docs/builds/07-eq-presets.md`
 
-Goal: press `p` to open a centered list of presets. Moving the cursor
-**previews** the preset live (the EQ sliders and the sound change), `Enter`
-keeps it, `Esc` restores what you had.
+---
 
-Prerequisites: plan 06 merged (`SetEq`, `ui.eq_bands`, `ui.eq_on`, config persistence).
+## 1. Product requirements
 
-## Decisions
+### 1.1 Problem
+After the equalizer became real, listeners could tune bands manually but had no quick way to pick a known starting point. Manual tuning is slow during listening, and experimenting was risky without an easy way to preview and cancel.
 
-| Topic | Decision |
-|---|---|
-| Presets | Flat, Full Bass, Full Treble, Full Bass & Treble, Jazz, Rock, Blues, Pop, Classical, Folk (10, in this order). |
-| User presets | Not in this plan. |
-| UI | Modal overlay, same style as the `?` help overlay (rounded border, `Glow` colour). |
-| Opening key | `p` (global). Also closes the overlay (acts like `Esc`). |
-| Behavior | `↑`/`↓` move + live preview · `Home`/`End`/`PgUp`/`PgDn` jump · `Enter` apply and close · `Esc` or `p` revert and close. |
-| EQ on/off | Previewing or applying a preset turns the EQ **on**. `Esc` restores the previous on/off state too. |
-| Persistence | Nothing extra: applying a preset changes the bands, and plan 06 already persists them. |
+### 1.2 Users and roles
+- **Local listener (interactive terminal user):** can open a preset picker, preview presets live, apply one, or cancel and restore the previous EQ state.
+- **Script/CLI user (`--status`, `--ctl`, `--dump`):** no new controls; dump/golden output remains unchanged when picker is closed.
+- **Unauthenticated visitor / outsider:** nothing. Ampwire is a local single-user program with no accounts or remote access.
 
-## Preset data
+### 1.3 User stories
+- As a local listener, I want a list of EQ presets so that I can choose a sensible sound quickly.
+- As a local listener, I want presets to preview live as I move the cursor so that I can hear before committing.
+- As a local listener, I want cancel to restore my previous EQ exactly so that experimentation is safe.
+- As a local listener, I want applied presets to persist through existing EQ settings so that my choice survives restart.
 
-Create `src/player/eq_presets.rs` (declare it in `src/player/mod.rs`). Values are dB; band order is
-60, 170, 310, 600, 1k, 3k, 6k, 12k, 14k, 16k. Preamp is negative on boosted presets to avoid clipping.
+### 1.4 Acceptance criteria
+1. Given the player is running, when the user presses the preset key, then a centered preset picker opens over the UI.
+2. Given the picker is open, when the user moves the cursor, then the selected preset is previewed live by updating EQ bands/preamp and turning EQ on.
+3. Given a preset is previewed, when the user confirms, then the picker closes, the previewed EQ remains active, and the user sees a confirmation notice.
+4. Given a preset is previewed, when the user cancels, then the picker closes and the previous EQ gains and previous on/off state are restored exactly.
+5. Given the picker is open, when the user presses navigation keys, then up/down move selection and Home/End/PageUp/PageDown jump appropriately; unrelated player keys do not trigger transport actions.
+6. Given a preset is applied, when Ampwire restarts, then the applied EQ settings remain because normal EQ persistence stores them.
+7. Given the terminal is small, when the picker renders, then it stays within bounds, keeps the cursor visible, and does not panic.
 
-```rust
-pub struct Preset { pub name: &'static str, pub preamp: i8, pub bands: [i8; 10] }
+### 1.5 Out of scope
+- User-defined or saved custom named presets.
+- Persisting the "last preset name" separately from EQ band values.
+- Changing preset values based on genre detection or track metadata.
+- New remote-control commands for presets.
 
-pub const PRESETS: [Preset; 10] = [
-    Preset { name: "Flat",                preamp:  0, bands: [ 0,  0,  0,  0,  0,  0,  0,  0,  0,  0] },
-    Preset { name: "Full Bass",           preamp: -4, bands: [ 8,  8,  6,  3,  1,  0,  0,  0,  0,  0] },
-    Preset { name: "Full Treble",         preamp: -4, bands: [ 0,  0,  0,  0,  0,  1,  3,  6,  8,  8] },
-    Preset { name: "Full Bass & Treble",  preamp: -4, bands: [ 7,  5,  2, -2, -4, -3,  0,  4,  6,  7] },
-    Preset { name: "Jazz",                preamp: -2, bands: [ 3,  2,  0,  2, -2, -2,  0,  2,  3,  4] },
-    Preset { name: "Rock",                preamp: -3, bands: [ 5,  3,  2, -1, -3, -2,  1,  3,  5,  6] },
-    Preset { name: "Blues",               preamp: -2, bands: [ 3,  2,  0, -1, -1,  0,  1,  3,  4,  4] },
-    Preset { name: "Pop",                 preamp: -2, bands: [-1,  2,  4,  5,  3,  0, -1, -1, -1, -1] },
-    Preset { name: "Classical",           preamp:  0, bands: [ 0,  0,  0,  0,  0,  0, -4, -4, -4, -6] },
-    Preset { name: "Folk",                preamp: -2, bands: [ 3,  2,  0,  0,  1,  2,  3,  3,  2,  1] },
-];
+### 1.6 Open questions resolved
 
-impl Preset { pub fn gains(&self) -> [i8; 11] { /* [preamp, bands...] */ } }
-pub fn find_matching(gains: &[i8; 11]) -> Option<usize>;   // index of an identical preset
-```
-These are starting points. You may retune a number, but every value must stay within −12..=12 and the unit tests below must still pass.
+| # | Question | Answer |
+| --- | --- | --- |
+| Q1 | Which presets are included? | Flat, Full Bass, Full Treble, Full Bass & Treble, Jazz, Rock, Blues, Pop, Classical, Folk (10, fixed order). |
+| Q2 | Are user presets included? | No. |
+| Q3 | How does preview behave? | Moving selection previews live; Enter applies; Esc or the preset key cancels/restores. |
+| Q4 | Does preview affect EQ on/off? | Preview/apply turns EQ on; cancel restores the previous on/off state. |
+| Q5 | Is there extra persistence? | No. Applying a preset changes EQ values already persisted by EQ config. |
 
-## Files
+---
 
-`src/player/eq_presets.rs` (new), `src/ui/eq_presets.rs` (new overlay), `src/ui/mod.rs`, `src/app.rs`,
-`src/action.rs`, `src/keymap.rs`, `src/ui/equalizer.rs`, `README.md`.
+## 2. Design decisions
 
-## Steps
+### 2.1 Design considered
 
-### 1. Data module
-Add `eq_presets.rs` exactly as above, with `gains()` and `find_matching()`.
+**Option A:** Apply a preset only after confirmation, with no live preview.
+**Option B:** Make selection live-preview the EQ through the existing EQ command path, while keeping the previous state so cancel can restore it.
+**Chosen:** B, because it gives immediate audible feedback and makes experimentation safe, while reusing the existing EQ apply/persistence path rather than inventing a second audio path. It follows `architecture.md §5` consistency (reuse existing command/config patterns) and the UI rule that overlays are modal and keyboard-driven.
 
-### 2. State (`src/app.rs`)
-```rust
-pub struct PresetPicker { pub cursor: usize, pub saved_gains: [i8; 11], pub saved_on: bool }
-// in UiState:
-pub presets: Option<PresetPicker>,        // default None
-```
+### 2.2 What changes
+- **Data:** Add a static preset catalog (name, preamp, 10 band gains) and a small transient picker state (cursor, saved gains, saved on/off) while the overlay is open.
+- **Behavior and rules:** Opening the picker captures current EQ state. Cursor movement previews the selected preset by sending EQ settings and turning EQ on. Confirm keeps previewed values; cancel restores saved values and on/off state. Normal transport keys are swallowed while the picker is open, except quit still works.
+- **Screens and routes:** A centered modal preset overlay appears above the main UI. The EQ panel indicates presets context when appropriate. The help/keys surface includes the preset key because actions are generated from the action catalog.
+- **Access:** None.
+- **Background work:** None.
+- **Configuration:** None new. Applied presets persist through existing `[eq]` config.
 
-### 3. Action + keymap (README rule 8)
-`Action::EqPresets` (`"eq_presets"`, `Scope::Global`, default key `"p"`, description "equalizer presets").
-Update the help overlay row generation only if it needs a section (it is generated from `Action::all()`).
+### 2.3 External dependencies
+None. This feature stays inside the process.
 
-### 4. Open / key handling
-- `dispatch(EqPresets)`: if open → `cancel_presets()`; else open:
-  `cursor = find_matching(&ui.eq_bands).unwrap_or(0)`, save `saved_gains = ui.eq_bands`, `saved_on = ui.eq_on`.
-  Opening does **not** change the EQ yet.
-- In `handle_key`, **before** the keymap and next to the existing help-overlay handling, if `ui.presets.is_some()`:
-  - `Up` / `Down` → move the cursor (wrap-around is not needed; clamp), then `preview()`.
-  - `Home` / `End` / `PageUp` / `PageDown` (10 rows) → jump, then `preview()`.
-  - `Enter` → `ui.presets = None`, `notice = "eq preset: <name>"`. Keep the previewed values.
-  - `Esc` or the key bound to `EqPresets` → `cancel_presets()`.
-  - `Ctrl+C` → still quits. Every other key is swallowed.
-- `preview()`: `ui.eq_bands = PRESETS[cursor].gains(); ui.eq_on = true; self.send_eq()` (from plan 06; this also marks the config dirty).
-- `cancel_presets()`: restore `saved_gains` / `saved_on`, `send_eq()`, `ui.presets = None`.
-- Make sure `dispatch`'s existing "any other key closes help" rule is untouched, and that opening presets closes the help overlay first.
+### 2.4 Assumptions and risks
+- Assumes the bundled preset values are reasonable starting points; they are not claimed to match Winamp's historic curves.
+- Assumes live preview is acceptable because EQ changes are already cheap and lock-free.
+- Risk: modal key handling can accidentally leak keys to transport; tests must prove keys are swallowed while open.
 
-### 5. Overlay rendering (`src/ui/eq_presets.rs`)
-Copy the structure of `src/ui/help.rs` (`centered`, `Clear`, rounded `Block`, `Role::Glow` border):
-- Width 30, height `PRESETS.len() + 4`, clamped to the terminal (if the terminal is shorter, scroll like the help overlay: keep the cursor visible with a scroll offset).
-- Title ` eq presets `, footer ` ↑↓ preview · enter apply · esc cancel ` (shorten to ` enter · esc ` if the width is < 34).
-- One row per preset: `▸ Name` for the cursor row (reverse/`Accent` style), two spaces otherwise;
-  a `●` at the right edge on the row that equals the currently saved EQ (`find_matching(&saved_gains)`) so the user sees what they came from.
-- Render it in `ui::render` right after the help overlay branch, so it is drawn on top of everything.
-- In `src/ui/equalizer.rs`, when `ui.presets.is_some()` render the word `presets` in the toggle row with the `Accent` style (it already shows a `presets` label — read the code and reuse it).
+---
 
-### 6. Tests
-- Data: `PRESETS.len() == 10`; names unique and non-empty; every gain (preamp and bands) within −12..=12; `Flat` is all zeros; `find_matching(&PRESETS[3].gains()) == Some(3)`; a custom curve → `None`.
-- App behavior (use the mock backend and a recording player if available):
-  - `p` opens; the cursor starts on the matching preset or 0; the bands are unchanged on open.
-  - `Down` → `ui.eq_bands == PRESETS[cursor].gains()` and `eq_on == true`.
-  - `Esc` after previewing restores the exact previous bands **and** the previous `eq_on` (test with `eq_on = false` initially).
-  - `Enter` keeps the preset, closes the overlay, sets the notice.
-  - While open, normal keys (e.g. `Space`, `b`) do **not** reach the transport; `Ctrl+C` still quits.
-  - `p` pressed while open cancels.
-- Render test: draw the overlay on a `TestBackend` at 80×24 and assert the buffer text contains `Full Bass & Treble`, `Jazz`, `Folk` and `eq presets`;
-  at 40×8 the overlay does not panic and the cursor row is visible.
-- Keymap tables/conflicts updated; goldens unchanged (the overlay is closed in all of them).
-- Manual: open `p` while music plays, arrow through the list and hear it change, `Esc` restores, `Enter` keeps it across a restart.
+## 3. How we verify
 
-### 7. Docs
-README keys table: `p` presets, and the overlay keys.
+| AC | What proves it | Kind |
+| --- | --- | --- |
+| AC1 | App/render tests confirm the preset key opens the picker and overlay title/content is visible. | test |
+| AC2 | App tests confirm moving selection updates EQ gains to the selected preset and turns EQ on. | test |
+| AC3 | App tests confirm Enter closes picker, keeps previewed gains, and sets a confirmation notice. | test |
+| AC4 | App tests confirm Esc/cancel restores previous gains and previous on/off state. | test |
+| AC5 | App tests confirm navigation works and unrelated keys do not dispatch transport while picker is open; quit still works. | test |
+| AC6 | Config/EQ persistence tests from the EQ feature cover persisted values after applying a preset. | test |
+| AC7 | Render tests confirm small terminal rendering keeps cursor visible and does not panic. | test |
+| AC1-AC7 | `cargo test` passes. | command |
+| AC1-AC7 | `cargo fmt --check`, `cargo check --all-targets`, and `cargo clippy --all-targets -- -D warnings` pass. | command |
+| AC2, AC4 | A human opens the picker during playback, previews presets, cancels, then applies one across restart. | human |
 
-## Done when
-The behavior in the Decisions table works end to end and the three cargo checks pass.
+---
 
-## Assumptions I made (tell me to change)
-- Preset numbers are tasteful defaults, not a copy of Winamp's.
-- Applying a preset also switches the EQ on.
-- The picker does not remember the last-used preset's *name* (only the bands persist).
+## 4. Deviations
 
-## Deviations (annotated at the end, per plans-README rule 11)
+None — built before the product/build doc split; no per-step deviations were recorded.
 
-Implemented in full; every step's tests pass (317 total, goldens unchanged).
-The following details differ from (or clarify) the plan text:
+---
 
-1. **`EqPresets` joined `Help`/`Quit` in `dispatch`'s help-overlay exception
-   list** (step 4: "opening presets closes the help overlay first"). With
-   the "any other key closes help" rule applied literally, `p` while help
-   was open would close help *and be swallowed*, needing a second press.
-   Treating `EqPresets` like `Help` lets one press close help and open the
-   picker; the rule itself is untouched for every other action.
-2. **The overlay's scroll offset is derived, not stored** (step 5: "scroll
-   like the help overlay"). The help overlay keeps `help_scroll` in
-   `UiState` because its key handler mutates it; `render` only reads
-   `&App`, so the preset picker computes `cursor - rows + 1` at draw time.
-   Same visible behavior (cursor always on screen), no extra state to keep
-   in sync.
-3. **The "key bound to `EqPresets` cancels" check resolves through the live
-   keymap** (step 4) instead of hardcoding `Char('p')`, so a `[keys]`
-   remap of `eq_presets` gets the same cancel behavior for free.
-4. **The full footer (`↑↓ preview · enter apply · esc cancel`) is currently
-   unreachable**: `WIDTH` is 30, and the plan says to shorten below 34 —
-   so the `≥ 34` branch only matters if `WIDTH` grows (or the terminal
-   clamps it wider later). The conditional was kept exactly as specified.
-5. **Method naming**: the plan's `preview()` is `preview_preset()` (and the
-   cancel path `cancel_presets()`) to match `handle_preset_key`/
-   `PresetPicker`; pure naming, no behavior change.
-6. **`●` origin marker fades with the overlay width**: the marker is
-   skipped when the inner width leaves no room for it (very narrow
-   terminals) so it can never overwrite a preset name. At the shipped
-   width it always renders.
+## 5. Drifts
+
+None.

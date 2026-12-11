@@ -1,476 +1,235 @@
-# Plan 10 — Native Samba: pass `smb://` anywhere a file path works
+# Feature: 010 — Native SMB shares
 
-**Status:** ✅ done — 2026-10-25, 96da753. 457 tests pass (443 run, 14
-`#[ignore]`d: a visual dump, the two audio-device smokes, the real-server
-Jellyfin smoke and **ten real-Samba smokes**, all ten green here against
-`smb://hyperion.local` — including one end-to-end engine→device playback of
-a share file), goldens unchanged (the mock player is untouched), `cargo
-fmt --check` + `cargo clippy --all-targets -- -D warnings` green.
-
-Goal: `smb://server/share/path` works as a **file URL** — everywhere a local
-path works today, with no kernel mount:
-
-```sh
-cargo run -- smb://nas/Music
-cargo run -- ~/Music smb://nas/More-Music   # mixed local + remote
-```
-
-In-app `l` (Open/replace) and `a` (Add/append) accept the same URLs. A share
-directory scans recursively into the playlist; a single-file URL loads that
-one track. Playback, seek, EQ, gapless and the format line behave like local
-files.
-
-Prerequisites: plans 03 (engine, decoder, `PlayOrder`), 04 (seek/clock), 08
-(remote-track pattern: `TrackSource::Remote`, worker-thread load, cache vs
-stream, credential hygiene), 09 (gapless `Queue` + boundary) merged.
-
-## Why this shape
-
-Today `smb://` cannot work:
-
-- `src/main.rs:112-117` maps every CLI arg via `PathBuf::from`.
-- `src/app.rs:705-720` `submit_prompt` does `expand_tilde` + `path.exists()`
-  — an `smb://` string always becomes `not found`.
-- `src/library/mod.rs:97` `spawn_scan(Vec<PathBuf>)` uses `WalkDir` + `std::fs`
-  only; `src/player/mod.rs:134` has no SMB identity; `src/audio/decoder.rs:104`
-  `open_at(&Path)` and `src/audio/engine.rs:44` `Load{path}` are file-only.
-
-Jellyfin (plan 08) is the template: worker-thread discovery, `TrackSource`
-variant, engine-owned credentials, seekable `MediaSource` for stream mode,
-rolling-window cache for cache mode, gapless `QueueSource` extension. SMB
-differs in one way: the server is a filesystem, not an API — discovery is a
-recursive directory walk, not paged JSON.
-
-## Research findings (verify in step 0, do not assume)
-
-- SMB2/3 servers support random-access reads (read at offset), so a seekable
-  `Read + Seek` source over SMB is natural — no `Range`-fallback dance like
-  `src/jellyfin/http_source.rs:31-42`. What must be verified is the **crate**,
-  not the protocol: directory listing, positioned read, and `Seek(End)`
-  (symphonia probes the end for M4A) against a real Samba server.
-- `lofty` reads tags from any `Read + Seek` (`read_from`), not just
-  `read_from_path` (`src/library/mod.rs:42`). Tags can be read without
-  downloading the whole file — but confirm per-format footer/header reads do
-  not degenerate into full-file downloads over SMB.
-- Symphonia needs `MediaSource: Read + Seek + Send + Sync` with
-  `is_seekable() == true` and ideally `byte_len()`
-  (`src/audio/decoder.rs:117-121`). A thin SMB wrapper qualifies if the crate
-  gives `len` + `read_at`.
-- Credential rule carries over from plan 08: password lives only in the
-  client/setup object, travels never in a URL, notice, error text or `Debug`.
-
-## Decisions
-
-| Topic | Decision |
-|---|---|
-| URL form | `smb://server/share/path/to/dir-or-file`. Scheme match is case-insensitive, `server` is host/`IP`, `share` is mandatory, `path` may be empty (= share root). Percent-decoding for `%20` etc. `..` segments, empty server/share, and embedded credentials (`smb://user:pass@…`) are rejected — credentials come only from config/env (row below). |
-| Where URLs are accepted | Everywhere a path is: CLI positionals, `l` prompt (Replace), `a` prompt (Append). New helper `parse_load_input(text) -> LoadInput::{Local(PathBuf), Smb(SmbUrl)}`; `smb://` bypasses `expand_tilde` and the `path.exists()` gate in `submit_prompt`. Mixed `Vec<LoadInput>` allowed on one command line. |
-| Single file vs dir | Extension check reuses `library::is_audio` (case-insensitive `wav/mp3/m4a/flac`); `._` AppleDouble sidecars ignored (same rule as `src/library/mod.rs:25`). Non-audio single URL counts as `skipped` (same notice path as local). |
-| Auth | `[smb]` config + `AMPWIRE_SMB_PASSWORD` > `password_file` > `password` (mirrors Jellyfin `api_key` precedence). Optional `username` (default `guest`), `domain`/`workgroup` optional. Manual `Debug` redacts password; every error is a fixed string (`smb: …`) carrying no URL query, password, or share internals. Recommend `chmod 600 config.toml`. |
-| Modes | `mode = "cache"` (default, download-then-play, robust on slow links) and `mode = "stream"` (seekable SMB source, nothing stored). Same names/semantics as Jellyfin; `cache` is the MVP if step 0 forces a cut. |
-| Scan threading | `spawn_smb_scan` on a worker thread, same `ScanMsg::{Progress, Done}` protocol as `src/library/mod.rs:87`, polled from `App::tick`. UI never blocks on network. |
-| Playback cache | Dedicated downloader thread into `ampwire-smb-<pid>/` (`0700` unix), `<hash>.part` → rename when complete, rolling window current + 3 ahead + 3 behind in *play* order (shuffle respected). Same eviction/priority rules as `src/jellyfin/cache.rs:1-12`. Engine then gets plain `Load{path}` — seek/EQ/spectrum/gapless unchanged. |
-| Playback stream | `SmbFileSource: MediaSource` wrapping positioned SMB reads; `Decoder::open_source` (existing, `src/audio/decoder.rs:117`); new `EngineCmd::LoadSmb` + `QueueSource::Smb`; `streaming=true` doubles the ring to ≈2 s like `src/audio/engine.rs:868`. Credentials live in engine-owned `SmbSetup`, never in `Track`. |
-| Gapless | `RealPlayer::queue_source`/`refresh_queue` (`src/player/real.rs:824-868`) handle SMB: cache mode queues only `path_if_ready()`, stream mode always queueable. Boundary clock (`PlaybackHandle::boundary`) unchanged. |
-| Notices | `smb: …` prefix. Reuse local wording where possible: `loading… N files`, `no audio files found`, `not found: smb://…`, `already loading`, `skipped <name>: <reason>`. Never quote passwords. |
-| Out of scope | SMB1, DFS referrals, Kerberos/SSO, symlink following (never follow, like `WalkDir::follow_links(false)`), server-side transcoding (always original bytes, decoded locally), resampling (hi-fi rule 7 stands). |
-
-## Config
-
-```toml
-[smb]
-server = "192.168.1.10"   # default when the URL gives only share/path
-share = "Music"            # default when the URL gives only path
-username = "luis"          # default "guest"
-# password = "…"           # or password_file, or AMPWIRE_SMB_PASSWORD (precedence in that order)
-# password_file = "smb.pass"
-# domain = "WORKGROUP"
-mode = "cache"             # "cache" | "stream"
-cache_ahead = 3            # cache mode only, 0–10
-cache_behind = 3
-# cache_dir = "/var/tmp"   # optional parent of ampwire-smb-<pid>
-```
-
-`Config.smb: Option<SmbConfig>` (`#[serde(default)]`, unknown `mode` →
-`cache` + notice, same pattern as `JellyfinMode`). `Config::save` leaves
-`[smb]` untouched (add test, same as `[jellyfin]`). Startup sweeps stale
-`ampwire-smb-<pid>` dirs older than 24 h (same helper shape as
-`sweep_stale_dirs`).
-
-## Files
-
-`Cargo.toml`, `src/config.rs`, `src/main.rs`, `src/app.rs`,
-`src/player/mod.rs`, `src/player/real.rs`, `src/audio/decoder.rs` (no change
-expected — verify), `src/audio/engine.rs`, `src/library/mod.rs` (reuse
-`is_audio`/sidecar helpers), `README.md`, `AGENTS.md`.
-New: `src/smb/mod.rs` (URL parse, client, `SmbSetup`), `src/smb/scan.rs`
-(worker walk + tags), `src/smb/cache.rs` (rolling downloader, cache mode),
-`src/smb/source.rs` (seekable `MediaSource`, stream mode).
-
-## Steps
-
-### 0. Spike — pick the SMB crate (do this first; record result here)
-
-1. `cargo add smb` (pure-Rust candidate) and one `libsmbclient`-binding
-   fallback; read docs.rs for the resolved versions (plans-README rule 1 —
-   APIs differ per minor).
-2. Against a real Samba server verify: connect with user/pass, recursive
-   listing of a music share, open + `read_at` at 0 and at end-of-file, file
-   length, and a 30 s streaming read with no disconnect. Record throughput
-   and whether `Seek(End)` + backward seek work.
-3. Verify `Decoder::open_source` over the wrapper for one `flac` + one `m4a`
-   from `tests/fixtures/` hosted on the share (seek ±5 s, decode to EOF).
-4. If no crate passes: stop, ship nothing, document the blocker here. Do not
-   invent an SMB client.
-
-#### Result — done, 2026-10-24
-
-Server: a real **Samba 4.25** at `smb://hyperion.local/datastore` (music
-tree `media/music/tree63`), reachable as **guest only** (`/GUEST`,
-anonymous) — no account was available, so a *user/pass* login was **not**
-exercised (the same `share_connect` call, unknown-gap accepted per the
-owner). Candidates spiked: `smb` 0.12.1 and `pavao` 0.3.1
-(`libsmbclient` 4.25.0, `pkg-config` found the system lib).
-
-| Check (step 0.2/0.3) | `smb` 0.12.1 — pure Rust | `pavao` 0.3.1 — libsmbclient |
-|---|---|---|
-| connect (guest/anonymous) | ✅ | ✅ |
-| recursive listing of a music share | ✅ 4 dirs / 63 files / 46 audio | ✅ identical counts |
-| `read_at` at 0 | ✅ | ➖ **no positioned-read API** (`seek` + `read` on a shared fd only) |
-| `read_at` at end-of-file | ✅ `Ok(0)` | ✅ `Read` → `Ok(0)` |
-| file length | ✅ `get_len()` (known at open) | ✅ `stat().size` / `list_dirplus` |
-| `Seek(End)` + backward seek | ✅ | ✅ |
-| 30 s streaming read, no disconnect | ✅ 36.9 MiB / 30.0 s, 3 passes, never dropped | ➖ 5 s probe only |
-| throughput, by read size | **1.3 / 4.1 / 8.8 MiB/s** at 64 KiB / 256 KiB / 1 MiB (round-trip bound) | 16.4 MiB/s at 1 MiB |
-| `Decoder::open_source` over the wrapper: `tone.flac`, `tone_aac.m4a`, `tone_alac.m4a` from `tests/fixtures/` hosted on `//hyperion.local/shared/ampwire_spike/` | ✅ sample-exact vs the local file; `byte_len` correct; on a real song: open at 0 → open at +5 s (fewer samples, offset ≤ 5 s) → open at 0 again (same count) | ➖ `SmbFile<'a>` borrows its client, so it can never be a `'static` symphonia `MediaSource` |
-
-**Chosen: `smb` 0.12.1** —
-`smb = { version = "0.12.1", default-features = false, features = ["multi_threaded", "sign", "encrypt"] }`,
-i.e. the crate's **sync (`multi_threaded`)** threading model: no tokio, no
-NetBIOS transport, no compression feature. The fallback lost because:
-
-1. `pavao::SmbFile<'a>` borrows its `SmbClient` → not `'static`, so it
-   cannot be the `Box<dyn MediaSource>` step 6 needs without leaking the
-   client;
-2. pavao takes **one process-wide lock for every operation on every client**
-   (its own docs: "a blocking SMB request therefore delays every other
-   Pavão SMB operation") — the scan thread, the cache downloader and the
-   engine thread would serialize each other (plans-README rule 5);
-3. libsmbclient has no positioned read, while SMB2 `READ` is positioned
-   natively — exactly what step 0.2 asks to verify;
-4. build cost: pavao makes `libsmbclient` a hard build dependency of every
-   ampwire build (its `vendored` feature compiles Samba from source instead);
-   `smb` is pure Rust. It was `cargo add`ed, spiked live, then `cargo
-   remove`d.
-
-What the spike produced (kept as the base for the later steps):
-
-- `src/smb/mod.rs::SmbClientCfg` (connect + redacted `Debug`) and
-  `src/smb/source.rs::SmbFileSource` (`Read` + `Seek` + `MediaSource`,
-  closes its handle on drop) — step 6's source, written early because
-  step 0.3 needs a wrapper to decode through.
-- Guest login on this server needs
-  `ConnectionConfig::allow_unsigned_guest_access = true` **and** the login
-  string `/GUEST` (the crate's guest spelling); `guest`, `GUEST` and `""`
-  all fail ("session setup succeeded before SSPI authentication completed" /
-  "empty identity"). The smoke harness tries candidates in that order.
-- Real-server checks are `#[ignore]`d unit tests:
-  `AMPWIRE_SMB_TEST_SERVER=hyperion.local AMPWIRE_SMB_TEST_SHARE=datastore AMPWIRE_SMB_TEST_PATH=media/music/tree63 cargo test smb_spike -- --ignored --nocapture`
-  (listing / positioned reads / 30 s stream / ±5 s seek), and
-  `…_SHARE=shared AMPWIRE_SMB_TEST_PATH=ampwire_spike` for the fixture
-  decode. The five `tests/fixtures/*` files were uploaded to
-  `//hyperion.local/shared/ampwire_spike/` with:
-  `smbclient //hyperion.local/shared -N -c 'cd ampwire_spike; put tests/fixtures/tone.flac tone.flac; …'`
-  (that share is writable for guests; `datastore` is read-only). They are
-  left there so the smokes stay runnable — remove them with
-  `smbclient //hyperion.local/shared -N -c 'cd ampwire_spike; del tone.flac; del tone.mp3; del tone.wav; del tone_aac.m4a; del tone_alac.m4a; rmdir ampwire_spike'`
-  when the plan is archived.
-- Numbers worth keeping: symphonia's `MediaSourceStream` read-ahead caps at
-  **64 KiB** per read, so stream mode on this link tops out at ≈1.3 MiB/s —
-  still ~2.3× the heaviest 24/96 FLAC (~0.6 MiB/s) — which is why
-  `decoder.rs` stays untouched (as the plan predicted) and cache mode stays
-  the default. The cache's 256 KiB chunks land at ~4 MiB/s.
-- Not exercised (out of scope per the plan): SMB1, DFS referrals
-  (`dfs: false` is set, so a DFS path errors instead of resolving),
-  Kerberos/SSO, symlinks (reparse points are skipped by the test walk),
-  server-side transcoding (always original bytes).
-
-### 1. URL + `LoadInput` (`src/smb/mod.rs`, `src/main.rs`, `src/app.rs`)
-
-```rust
-pub struct SmbUrl { pub server: String, pub share: String, pub path: String }
-impl SmbUrl { pub fn parse(text: &str) -> Result<SmbUrl, String>; pub fn canonical(&self) -> String; }
-pub enum LoadInput { Local(PathBuf), Smb(SmbUrl) }
-pub fn parse_load_input(text: &str) -> Result<LoadInput, String>;
-```
-
-- `parse`: trim, case-insensitive `smb://` prefix, split server/share/path,
-  percent-decode, reject `..`, empty server/share, `user:pass@`.
-- `canonical()`: `smb://server/share/path` (lowercased server, no trailing
-  slash except root) — the only string shown in notices and used as cache key.
-- `main.rs`: CLI args map through `parse_load_input` (invalid `smb://` →
-  `eprintln!("ampwire: …")` + exit 2, same as `--dump` errors). Mixed
-  local + SMB allowed.
-- `app.rs::submit_prompt`: try `parse_load_input` first; `Smb` skips
-  `expand_tilde`/`exists()` and calls `load_inputs(vec![…], mode)`.
-- `App::load_paths(Vec<PathBuf>)` becomes `load_inputs(Vec<LoadInput>)`
-  (keep `load_paths` as a thin wrapper if tests use it). Empty vec → no-op.
-  Tests: parse table (case, `%20`, trailing slash, rejections), CLI mixed
-  routing, prompt `not found: smb://…` on parse failure.
-
-### 2. `TrackSource::Smb` (`src/player/mod.rs`)
-
-```rust
-pub enum TrackSource {
-    Local(PathBuf),
-    Remote { .. },          // unchanged (plan 08)
-    Smb { url: SmbUrl },    // canonical server/share/path; no credentials
-}
-```
-
-- `SmbUrl: Clone + PartialEq + Eq` (store split fields, not the raw string).
-- `display_name()`: tags first, else file stem of `url.path` (same rule as
-  local; remote-Jellyfin fallback untouched). `sort_key()`: tags first, else
-  `canonical().to_lowercase()`. `is_remote()` → true for `Smb` (drives cache
-  window + any remote-only UI rule).
-- Fix every `match source` (compiler lists them: `playlist.rs`, `real.rs`,
-  `jellyfin/cache.rs::from_track`, engine `QueueSource` builder).
-- Tests next to the code: stem fallback, `?` on empty path, sort/lowercase.
-
-### 3. SMB scan worker (`src/smb/scan.rs`)
-
-```rust
-pub fn spawn_smb_scan(url: SmbUrl, client_cfg: SmbClientCfg, tx: Sender<ScanMsg>) // reuses library::ScanMsg
-```
-
-- Runs on its own thread (plans-README rule 5). Recursive walk via the crate
-  from step 0, never following symlinks; `Progress{found}` every 50 files;
-  final `Done{tracks, skipped}`. Unreadable entries → `skipped`.
-- Per file: extension + `._` filter via shared `library::{is_audio}` helpers
-  (extract to shared spot if private), then `lofty::read_from(remote_reader)`
-  for artist/title/duration/bitrate (same mapping as
-  `src/library/mod.rs:34-76`). Never fails the scan: tag-less → stem-named
-  track (still playable).
-- `App::poll_smb` mirrors `poll_scan`/`poll_jellyfin`: progress notice
-  `loading… N files`, `Done` → `ReplaceTracks`/`AddTracks` per `ScanMode`.
-  Concurrent local + SMB loads: run both threads, merge `Done`s (or refuse
-  with `already loading` if simpler — decide in implementation, document
-  here).
-- Tests: fixture tree with nested dirs, non-audio ignored, `._` ignored,
-  hidden `.foo.flac` kept, zero-byte file still yields a track, progress ticks
-  at 50/100 (mirror `src/library/mod.rs:309-334`).
-
-  **Decisions taken here (2026-10-25):**
-  - *Concurrent local + SMB*: **run both, merge the `Done`s.**
-    `App::load_inputs` starts the disk scanner plus one
-    `smb::scan::spawn_smb_scan` thread per `smb://` URL over a **single**
-    `mpsc` channel (`mpsc::Sender` is `Clone`), and `App::poll_scan` keeps
-    the receiver open until `scan_pending` workers have reported. The first
-    non-empty `Done` applies the mode the load was requested with and every
-    later one appends — otherwise the second half would wipe the first — and
-    `no audio files found` is only said when *every* worker came back empty.
-    The plan's simpler alternative still holds for **re-entrancy**: a second
-    load while any worker runs is refused with `already loading`.
-  - The plan's `App::poll_smb` was not needed: both workers talk to one
-    receiver, so `poll_scan` alone drains `Progress`/`Done`/`Failed` for
-    local *and* share scans (see above).
-  - `ScanMsg` gained a third variant, `Failed { reason }`: a worker that
-    could not even start (connect refused, root not found) needs to show one
-    fixed line, which `Done { tracks: [], … }` cannot carry. The local scan
-    never sends it.
-  - *Timing on the real server* (`media/music/tree63`, 46 files / 209 MB,
-    ~48 ms RTT): one tag read costs **16 round trips / 722 KB / ≈0.77 s**,
-    so a full scan is latency-bound (~0.7 s per file), not bandwidth-bound —
-    a 256 KiB read-ahead moved it to 16 reads / 2.9 MB / 0.90 s (the reads
-    are seek-triggered, so a bigger buffer only pulls more bytes). Hence the
-    `smb://` URL is announced as `loading… <canonical>` immediately,
-    before the first 50-file progress tick.
-  - `lofty::read_from` takes a `std::fs::File`, *not* any `Read + Seek` —
-    the plan's research note was optimistic; the scan uses
-    `lofty::probe::Probe::new(reader).guess_file_type()?.read()`, which does
-    accept any reader.
-
-### 4. Credentials + config (`src/config.rs`, `src/smb/mod.rs`)
-
-- `SmbConfig{server, share, username, password, password_file, domain, mode,
-  cache_ahead/behind, cache_dir, notice}` with `mode: SmbMode{Cache, Stream}`
-  (`snake_case`, unknown → `cache` + notice). Effective password resolution
-  `env > password_file (trimmed, relative to config dir) > password`.
-- Manual `Debug` prints `password: "<redacted>"`. `Config::save` never touches
-  `[smb]` (test: round-trip keeps password + comments). Parse-error path never
-  quotes the password. `is_complete()` = server/share-or-URL present; missing
-  section → `smb://` URLs still parse but playback reports
-  `smb: add [smb] credentials to config.toml`.
-- Tests: precedence, redaction, save-preservation, unknown-mode notice.
-
-### 5. Cache mode (`src/smb/cache.rs`, `src/player/real.rs`)
-
-Copy the `src/jellyfin/cache.rs` wire protocol with SMB identity:
-
-```rust
-pub struct SmbRef { pub url: SmbUrl }
-pub enum SmbCacheCmd { Window(Vec<SmbRef>), Shutdown }
-pub enum SmbCacheEvent { Ready{ url: SmbUrl, path: PathBuf }, Failed{ url: SmbUrl, error: String } }
-```
-
-- Downloader thread, `ampwire-smb-<pid>/` (`0700`), `<hash>.part` → rename to
-  `<hash>.<ext>`, 512 MiB/file cap, 256 KiB chunks, `try_recv` for newer
-  windows mid-download (keep if still wanted, else delete `.part` + restart).
-  Evict files not in `wanted`. `Drop` sends `Shutdown`, joins, removes dir.
-- `RealPlayer::new(smb: Option<&SmbConfig>)`: sweep stale dirs every mode;
-  `cache` mode creates the window. `update_smb_window()` on every track
-  change / order / playlist mutation: current + `upcoming(N)` remotes +
-  `previous(N)` remotes (play order, shuffle respected).
-- `start_smb`: `path_if_ready()` → `EngineCmd::Load{path}`; else `buffering…`
-  + `pending_smb` until `Ready` (same state machine as
-  `src/player/real.rs:775-814` `start_remote`). `Failed` → plan-03 skip path.
-- Tests: window priority/eviction, `.part`-never-ready, stale sweep by name
-  pattern only.
-
-### 6. Stream mode (`src/smb/source.rs`, `src/audio/engine.rs`)
-
-```rust
-pub struct SmbFileSource { /* positioned SMB reads, len, pos */ }
-impl Read + Seek for SmbFileSource // + MediaSource (is_seekable true, byte_len)
-pub enum EngineCmd { … LoadSmb{ url: SmbUrl, start: Duration }, … }
-pub enum QueueSource { …, Smb(SmbUrl) }
-pub struct SmbSetup { pub cfg: SmbClientCfg } // credentials, engine-owned
-```
-
-- `open_at(url, start)` on the engine thread (blocks there, never UI thread):
-  `Buffering` event first, then `Decoder::open_source(Box::new(source),
-  ext_hint, start)`. `streaming=true` ring ≈2 s (`engine.rs:868` branch).
-- Seek = `Decoder::open_at` equivalent over the SMB source (reload at offset);
-  `SeekUnsupported` restarts track (existing `PlayError` variant, no
-  string-matching).
-- `Drop`/connection loss mid-play → `EngineEvent::Error("smb: …")` fixed
-  string; Stop/Next stay responsive (no join on network).
-- Tests: `Read`/`Seek` cursor math (forward-discard limit if any, backward
-  re-open, EOF, seek-past-end), `Decoder` over the source for wav/flac/mp3/m4a
-  fixtures via a fake SMB backend; `#[ignore]` real-server smoke only.
-
-### 7. Gapless + transport (`src/player/real.rs`, `src/audio/engine.rs`)
-
-- `queue_source(i)`: `Smb` → cache mode `Local(path_if_ready()?)`, stream
-  mode `Smb(url)`. `refresh_queue()` unchanged otherwise (end-of-order,
-  repeat-wrap, stopped → `Unqueue`).
-- Engine `Queue{source: Smb,…}` pre-opens on the engine thread; incompatible
-  rate/channels → held `Error` at the boundary (today's skip path).
-  Every `Load`/`LoadSmb`/`Stop` drops the queue.
-- `tick`/`check_boundary` treat SMB-started and SMB-advanced tracks exactly
-  like local/Jellyfin (clock = `played >= boundary`, never the event arrival).
-- Tests: queued-compatible switch keeps one stream (fake `AudioOut`),
-  incompatible falls back to `Finished → Load`, repeat-wrap queues nothing.
-
-### 8. Docs + hygiene
-
-- `README.md`: Quickstart `smb://` example, `[smb]` block, `cache`/`stream`
-  table row, `chmod 600` note (extends the `[jellyfin]` paragraph).
-- `AGENTS.md`: boundaries line (`smb/` module), thread list, `TrackSource`
-  + `QueueSource` + `EngineCmd` additions, `0600`/`0700` note extended to
-  `ampwire-smb-<pid>`.
-- `.opencode/docs/features/README.md`: add plan 10 row; flip **Status** to ✅ done with date
-  + commit in the same commit that finishes it (plans-README rule).
-- Final gate (plans-README): `cargo fmt --check`, `cargo clippy
-  --all-targets -- -D warnings`, `cargo test` green; goldens unchanged
-  (mock player untouched).
+**Status:** done
+**Author:** plan agent (legacy plan, retroactively formatted)
+**Date:** 2026-10-25
+**Architecture version:** commit b38a6f1 of `.opencode/docs/architecture.md`
+**Build doc:** `.opencode/docs/builds/10-samba.md`
 
 ---
 
-## Deviations (annotated when the plan finished, 2026-10-25)
+## 1. Product requirements
 
-All eight steps shipped; these are the places where the code diverges from —
-or extends — the literal text above. Decisions the owner was asked about are
-marked **(decided)**; everything else was taken to keep the plan's
-observable behaviour intact.
+### 1.1 Problem
+Listeners who keep music on a NAS or file server cannot play it in Ampwire without mounting the share outside the app. That adds setup friction, depends on OS mount tools, and breaks the "pass a path and play" workflow. Ampwire needs to accept SMB share locations directly, scan them, and play them with the same controls as local files.
 
-1. **`[smb] server` / `share` do not exist (decided).** The config block
-   lists both as "default when the URL gives only share/path", but the URL
-   rule rejects an empty server or share, so they could never apply. The
-   owner chose strict URLs: `SmbConfig` carries `username`, `password`,
-   `password_file`, `domain`, `mode`, `cache_ahead/behind` and `cache_dir`
-   only, and the server always comes from the URL.
-2. **`SmbConfig::is_complete()` was dropped** — with `server`/`share` gone
-   there is nothing left for it to check. The plan's missing-section
-   behaviour survives as a *failure* hint instead: a connect that fails
-   while `config.smb.is_none()` reports `smb: add [smb] credentials to
-   config.toml` (otherwise the plain `smb: cannot connect`), so a working
-   guest share never has to configure anything.
-3. **`ScanMsg` gained a third variant, `Failed { reason }`.** The plan says
-   the walk "reuses `library::ScanMsg`" with `Progress`/`Done`, but a worker
-   that cannot even start (connect refused, root missing) needs to show one
-   fixed line, which `Done { tracks: [], … }` can only phrase as "no audio
-   files found". The local scan never sends it.
-4. **No `App::poll_smb` — one channel for both scanners.** Step 3 leaves the
-   concurrent-load design to the implementation ("run both threads, merge
-   `Done`s, or refuse with `already loading` — decide here, document here"):
-   `App::load_inputs` spawns the disk scanner *and* one `spawn_smb_scan`
-   thread per URL over a **single** `mpsc` channel, `App::poll_scan` keeps
-   the receiver until `scan_pending` reaches 0, the first non-empty `Done`
-   applies the load's mode and every later one appends (so a mixed
-   `ampwire ~/Music smb://nas/More` never loses a half), and *re-entrancy*
-   keeps the plan's simpler rule: a second load while any worker runs is
-   `already loading`. (Recorded in step 3 above too.)
-5. **`loading… <canonical>` is announced when the SMB load starts.** Step 3's
-   `Progress{found}` only fires every 50 files; at the measured tag-read
-   cost (≈0.7 s/file, see below) the UI would sit silent for half a minute
-   before the first notice. The URL is announced immediately and the
-   progress ticks overwrite it from there.
-6. **`lofty::read_from` takes a `std::fs::File`, not any `Read + Seek`.**
-   The research note was optimistic; the scan reads tags with
-   `lofty::probe::Probe::new(reader).guess_file_type()?.read()`, which does
-   accept any reader (over a 64 KiB `BufReader`). (Recorded in step 3.)
-7. **Guest logins retry spellings** (`""` → `/GUEST` → `guest` → `GUEST`).
-   The plan only says `username` defaults to `guest`, but Samba spells its
-   guest account differently per build — the `smb` crate's own tests use
-   `/GUEST`, and the real server used here accepts both at different times.
-   A *configured* account is never retried (one password, one attempt).
-8. **`RealPlayer::new` grew a second argument** (`jellyfin, smb`) and the
-   SMB cache directory is created **lazily on the first SMB track** instead
-   of in `new()`. Step 5 says "`cache` mode creates the window" at startup;
-   lazily means a session that never opens a share never creates a
-   directory. The stale-dir sweep still runs at startup in *every* mode, as
-   step 4 asks.
-9. **The plan-08 temp-dir helpers were parameterized, not copied.** Step 5
-   says "copy the `jellyfin/cache.rs` wire protocol"; the wire protocol and
-   the window logic were copied (with SMB identity), but `create_own_dir`,
-   `create_fresh_file`, `sweep_stale_dirs` and `size_label` now take the
-   directory *prefix* as an argument, so the audit-S4 logic (fresh `0700`
-   dir, never adopt an existing entry, `create_new` for `.part`) exists
-   once for both windows. SMB's prefix is `ampwire-smb-`.
-10. **`is_remote()` was split three ways.** The plan asks `is_remote()` to
-    become true for SMB so it drives "the cache window + any remote-only UI
-    rule" — but three of the rules it drove are Jellyfin's alone (the `j` /
-    `RemoveRemote` reload, `compute_window`, `stream_pure`'s EQ bypass).
-    Those moved to `is_jellyfin()`, `is_smb()` (`is_remote && !is_jellyfin`)
-    selects the SMB window, and `is_remote()` still covers Jellyfin + SMB.
-    Without this, pressing `j` would delete SMB rows and the Jellyfin
-    window would count SMB tracks it cannot download.
-11. **`SmbFileSource` reads through a `PositionedFile` trait** (production =
-    `smb::File`, tests = bytes in memory). That is step 6's "fake SMB
-    backend", and it means the two cursor-math tests drive the *real*
-    `Read`/`Seek` implementation instead of a copy of its arithmetic, and
-    the wav/flac/mp3/m4a decoder test needs no network. A live smoke pins
-    the other half: an open source outlives the `Client` that opened it.
-12. **Steps 6 and 7 were committed together** (`2eeff57`) — both landed
-    green and the engine/player files hold both halves; every other step has
-    its own commit.
-13. **`canonical()` never ends in `/`.** Step 1's "no trailing slash except
-    root" is read as: `path.is_empty()` → `smb://server/share`, which is
-    also the form the Quickstart documents as input, so
-    `parse(canonical(u)) == u` always holds (a key property for the cache
-    key). Percent-decoding happens per component *before* validation, so
-    `%2E%2E` is rejected as `..` too; `:` / `@` / `[` / `]` in the
-    authority are rejected as ports, credentials and IPv6 literals (the
-    plan lists credentials; the others follow from "server is host/IPv4").
-14. **README's status headline moved to "Phase 7 — native SMB shares"**,
-    following the existing convention (Phase 6 appeared when Jellyfin did).
-15. **Known gap kept open, as agreed while doing step 0**: only *guest*
-    login was verified against the real server — no user/password account
-    was available. The code path is the same `share_connect` call, but a
-    real-account smoke has not been run.
-16. **Not attempted (out of scope, unchanged):** SMB1, DFS (`dfs: false`, so
-    a DFS path errors instead of resolving), Kerberos/SSO, symlink following
-    (the walk skips reparse points), server-side transcoding, resampling,
-    and a parallel scan — one worker thread per URL, as the plan specifies,
-    even though tag reading is latency-bound.
+### 1.2 Users and roles
+- **Listener (local session user):** can pass an SMB location on the command line or in the load/add prompt, browse it into the playlist, and play tracks.
+- **SMB server administrator / share owner:** provides the share and credentials outside Ampwire.
+- **Unauthenticated visitor / outsider:** nothing. Ampwire is a local terminal application; there are no remote users or in-app accounts.
+
+### 1.3 User stories
+- As a listener, I want to open an `smb://` music folder the same way I open a local folder so that I can play NAS music without mounting it.
+- As a listener, I want a single SMB file URL to load one track so that I can play or queue a specific remote file.
+- As a listener, I want SMB playback to support seek, EQ, gain, and gapless behavior like local files so that remote files do not feel second-class.
+- As a listener, I want SMB credentials to be handled safely so that my password is not shown in logs, notices, or debug output.
+
+### 1.4 Acceptance criteria
+1. Given a valid `smb://server/share/path` on the command line, when Ampwire starts, then it treats the input as an SMB load target instead of a local filesystem path.
+2. Given a valid SMB directory URL entered in the open or add prompt, when the scan runs, then Ampwire scans the share recursively in the background and adds playable audio tracks to the playlist.
+3. Given a valid SMB single-file URL for a supported audio file, when it is loaded, then Ampwire adds that one track to the playlist.
+4. Given mixed local paths and SMB URLs in one load request, when loading completes, then both sources contribute tracks without one result wiping out the other.
+5. Given a malformed SMB URL or a missing SMB target, when the user submits it, then Ampwire shows a clear `smb:` or `not found` style notice and does not crash.
+6. Given SMB credentials configured through supported config/env sources, when Ampwire connects, then the password is used only for SMB authentication and never appears in URLs, notices, errors, or debug output.
+7. Given cache mode (the default), when an SMB track is played, then Ampwire downloads original bytes to a private temp cache window and plays from a local cached file.
+8. Given stream mode, when an SMB track is played or pre-queued for gapless, then Ampwire reads original bytes over SMB through a seekable source without storing a full cache file.
+9. Given a next track that is compatible for gapless playback, when the current SMB track reaches its end, then playback advances without a user-visible transport gap under the same rules as local/Jellyfin gapless.
+10. Given a load is already in progress, when the user starts another load, then Ampwire refuses with an `already loading` notice.
+
+### 1.5 Out of scope
+- SMB1, DFS referrals, Kerberos/SSO, and symlink/reparse-point following.
+- Server-side transcoding or audio resampling.
+- Mounting shares through the operating system.
+- Browsing shares interactively beyond passing a URL/path to load.
+- A parallel scan implementation beyond one worker per SMB URL.
+- Real-account SMB credential smoke verification when no real account is available (guest-only verification was recorded).
+
+### 1.6 Open questions resolved
+
+| # | Question | Answer |
+| --- | --- | --- |
+| Q1 | Where should SMB URLs be accepted? | Everywhere a local path is accepted: CLI positionals, open/replace prompt, and add/append prompt. |
+| Q2 | Should Ampwire support both cached and direct SMB playback? | Yes. Cache mode is default for robustness; stream mode is available for seekable direct reads. |
+| Q3 | How should credentials be supplied? | Through `[smb]` config and `AMPWIRE_SMB_PASSWORD` / password file / password precedence; never in the URL. |
+| Q4 | How should SMB URLs with missing server/share behave? | The URL must always include server and share; missing parts are invalid. |
+| Q5 | What SMB client implementation should be used? | Use the pure-Rust `smb` crate (v0.12.1, sync/multi-threaded features) after the spike; reject the `libsmbclient` binding because it cannot provide a safe `'static` seekable source and serializes operations behind a process-wide lock. |
+| Q6 | How should concurrent local and SMB loads behave? | Run workers and merge completed results, but refuse a new load while any load is already running. |
+
+---
+
+## 2. Design decisions
+
+### 2.1 Design considered
+
+**Option A:** Require users to mount SMB shares with the operating system and keep Ampwire local-file-only. This avoids SMB protocol work but keeps the main user problem unsolved.
+
+**Option B:** Add native SMB URL parsing, scanning, and playback using a seekable SMB source/cache window, reusing the existing remote-track and worker patterns. This solves the problem inside Ampwire and keeps the playback pipeline consistent.
+
+**Chosen:** B, because the product goal is "pass `smb://` anywhere a file path works" with no kernel mount. It follows the architecture rules that network/disk work runs off the audio/UI threads, the player owns transport state, and source-specific integrations live behind module boundaries (`architecture.md §4`, §5).
+
+### 2.2 What changes
+- **Data:** Tracks can come from an SMB source identified by a canonical SMB URL. SMB credentials are represented separately from tracks and are never stored in playlist rows.
+- **Behavior and rules:** Input parsing accepts local paths and SMB URLs. SMB scans run on worker threads, reuse the existing scan message flow, and produce playlist tracks. Playback supports cache and stream modes. Cache mode keeps a rolling window of SMB tracks and plays cached local files; stream mode opens a seekable SMB source. Gapless pre-queue supports SMB tracks. A connect failure with no SMB config gives a clear configuration hint.
+- **Screens and routes:** No new screens. The existing CLI positional arguments and the existing open/add prompt accept SMB URLs. Notices report loading, missing target, already-loading, and SMB errors.
+- **Access:** None in-app. SMB authentication uses configured credentials or guest access when no SMB config section exists.
+- **Background work:** One scan worker per SMB URL walks the share recursively and reads tags. Cache mode uses a downloader worker for the rolling SMB window. Stream mode opens SMB sources on the engine thread. Temp cache directories are private and stale SMB cache dirs are swept.
+- **Configuration:** A new optional `[smb]` section controls username, password sources, optional domain, mode (`cache` or `stream`), cache window size, and optional cache directory parent. No `server` or `share` config keys are used because the URL always carries them.
+
+### 2.3 External dependencies
+**SMB2/3 file server (real Samba/NAS share):** Ampwire relies on it for directory listing, file metadata, and positioned reads of original audio bytes. If the server is unreachable, denies access, or a path is missing, the user sees a fixed `smb:` error or not-found notice and existing playback state remains safe. The SMB module owns connection, scan, source reads, and cache downloads.
+
+### 2.4 Assumptions and risks
+- Assumes the selected pure-Rust SMB crate can list directories and perform positioned reads against real SMB2/3 servers; this was verified by a spike against a real Samba server.
+- Assumes guest access or configured credentials are sufficient; Kerberos/SSO is out of scope.
+- Risk: tag reading over SMB is latency-bound (measured around 0.7 s/file on the tested server), so scans announce loading immediately and progress updates may arrive in chunks.
+- Risk: only guest login was smoke-verified against the real server; password-authenticated accounts use the same connect call but were not real-server verified.
+- Risk: malformed `smb://` input is treated as a local-path fallback by the parser in the CLI/prompt path where that preserves the existing "not found" behavior; invalid SMB URLs that are explicitly parsed as SMB still produce SMB errors.
+
+---
+
+## 3. How we verify
+
+| AC | What proves it | Kind |
+| --- | --- | --- |
+| AC1 | CLI/load-input parsing tests accept `smb://` URLs as SMB inputs and keep mixed local+SMB arguments routable. | test |
+| AC2 | SMB scan tests walk a fixture tree recursively, ignore non-audio/AppleDouble entries, emit progress, and produce tracks. | test |
+| AC3 | SMB scan/load tests accept a single audio file URL and produce one track. | test |
+| AC4 | App load tests show mixed local and SMB results merge without the later result clearing the earlier one; a second load while busy is refused. | test |
+| AC5 | Parser/app tests show malformed or missing SMB targets produce the expected fixed notice/not-found result. | test |
+| AC6 | Config tests prove password precedence/redaction and save-preservation; code inspection confirms no password/URL secret is emitted in notices/errors/debug. | test + command |
+| AC7 | SMB cache tests prove rolling-window download, `.part` files are never ready, eviction works, and stale/private cache dirs are handled. | test |
+| AC8 | SMB source/decoder tests prove seekable reads and decode over the SMB source; engine/player tests cover SMB load/queue behavior. | test |
+| AC9 | Player/engine tests prove compatible queued SMB tracks advance by boundary and incompatible cases fall back to the normal skip path. | test |
+| AC10 | App tests prove a load started while scan work is pending returns `already loading`. | test |
+
+---
+
+## 4. Deviations
+
+| # | Build step | Plan said | Built instead |
+| --- | --- | --- | --- |
+| D1 | Step 1 / Config | `[smb]` would include `server` and `share` defaults for partial URLs. | `SmbConfig` has no `server`/`share` because URLs must always include server and share; strict URL validation makes those keys unreachable. |
+| D2 | Step 4 | `SmbConfig::is_complete()` would gate missing config. | `is_complete()` was removed; missing SMB config is reported as a connect-failure hint (`smb: add [smb] credentials to config.toml`) while guest/no-config connections can still work. |
+| D3 | Step 3 | Reuse `library::ScanMsg` (`Progress`/`Done`) directly. | `ScanMsg` gained `Failed { reason }` so a worker that cannot start can report a fixed error line; local scan never sends it. |
+| D4 | Step 3 | `App::poll_smb` might mirror existing pollers; concurrent local+SMB handling was left as an implementation choice. | No `poll_smb` was added. Local and SMB workers share one `mpsc` channel; `poll_scan` drains it until `scan_pending` reaches 0. First non-empty `Done` applies requested mode, later `Done`s append; re-entrant loads are refused as `already loading`. |
+| D5 | Step 3 | Progress notices would arrive every 50 files. | The SMB URL is announced immediately as `loading… <canonical>` before the first 50-file progress tick because tag reads are latency-bound. |
+| D6 | Step 3 | Tags could be read with `lofty::read_from` over any `Read + Seek`. | Tags are read with `lofty::probe::Probe::new(reader).guess_file_type()?.read()` because `read_from` takes `std::fs::File`. |
+| D7 | Step 4 / Spike | Guest username default was `guest`. | Guest login retries spellings `""`, `/GUEST`, `guest`, `GUEST`; configured accounts are tried once. |
+| D8 | Step 5 | `RealPlayer::new` would take SMB config and create cache in cache mode. | `RealPlayer::new` takes `(jellyfin, smb)` and SMB cache is created lazily on first SMB track; stale-dir sweep still runs in every mode. |
+| D9 | Step 5 | Copy Jellyfin temp-dir helpers. | Jellyfin temp-dir helpers were parameterized by prefix (`ampwire-jellyfin-`, `ampwire-smb-`) so private-dir/sweep logic exists once. |
+| D10 | Step 2 | Make `is_remote()` true for SMB. | `is_remote()` remains Jellyfin-or-SMB; Jellyfin-only rules use `is_jellyfin()` and SMB window selection uses `is_smb()`. |
+| D11 | Step 6 | Use a fake SMB backend for source tests. | `SmbFileSource` reads through a `PositionedFile` trait (real `smb::File` in production, in-memory bytes in tests); a real-server smoke proves an open source outlives its client. |
+| D12 | Steps 6-7 | Steps were listed separately. | Steps 6 and 7 landed together in one commit (`2eeff57`) after both were green. |
+| D13 | Step 1 | `canonical()` text suggested trailing slash except root. | `canonical()` never ends with `/`; `smb://server/share` is the canonical root form and parse/canonical round-trips. Percent-decoding happens per component before validation. |
+| D14 | Step 8 | README status note was unspecified. | README status headline moved to "Phase 7 — native SMB shares", matching existing phase convention. |
+| D15 | Step 0 | A user/pass login was not verified. | Only guest login was real-server verified; password auth remains an unverified real-server case, documented as a known gap. |
+| D16 | All | Out of scope remained out of scope. | No SMB1, DFS, Kerberos/SSO, symlink following, server transcoding, resampling, or parallel scan beyond one worker per URL was added. |
+
+### Original deviation notes (preserved)
+- Concurrent local + SMB loads run together over one channel; first non-empty `Done` applies requested mode and later ones append. Re-entrant load while workers run is refused.
+- `ScanMsg::Failed { reason }` exists for worker startup/connect/root errors.
+- SMB URL is announced as `loading… <canonical>` before 50-file progress ticks because tag reads were measured around 0.7 s/file on the tested server.
+- `lofty::probe::Probe` is used because `lofty::read_from` needs `std::fs::File`.
+- Guest login tries `""`, `/GUEST`, `guest`, `GUEST`; configured account is tried once.
+- `RealPlayer::new` takes `(jellyfin, smb)` and SMB cache dir is lazy.
+- Jellyfin/SMB temp-dir helpers are shared by prefix.
+- `is_remote()` split into Jellyfin/SMB-specific predicates for Jellyfin-only rules.
+- `SmbFileSource` uses `PositionedFile` trait for real tests and in-memory backends.
+- Steps 6 and 7 committed together as `2eeff57`.
+- `canonical()` never ends with `/`; authority rejects ports/credentials/IPv6 literals.
+- Real-server smoke used Samba 4.25 guest access at `smb://hyperion.local`.
+
+---
+
+## 5. Drifts
+
+D1
+  Cause: plan-gap
+  Evidence: `src/smb/mod.rs` / config shape and URL parser require server+share in every URL; plan config block proposed unreachable `server`/`share` defaults.
+  Why the plan missed it: the URL grammar and config example were written separately, so the "partial URL" case survived despite being impossible.
+  Fix applied: removed `server`/`share` config keys and kept strict URL validation.
+  Follow-up: none.
+
+D2
+  Cause: plan-gap
+  Evidence: `src/smb/mod.rs` and player connection path; guest mode must work with no `[smb]` section.
+  Why the plan missed it: it assumed missing config always meant unusable SMB, but guest shares are valid with no config.
+  Fix applied: dropped `is_complete()` and emitted a config hint only when connect fails and no SMB config exists.
+  Follow-up: none.
+
+D3
+  Cause: infeasible
+  Evidence: `src/library/mod.rs` scan message flow and SMB worker startup/connect failures.
+  Why the plan missed it: it reused the local scan protocol without covering "worker cannot start" as distinct from "scan found no audio".
+  Fix applied: added `ScanMsg::Failed { reason }` for startup/connect/root errors.
+  Follow-up: none.
+
+D4
+  Cause: unclear-instruction
+  Evidence: `src/app.rs` scan loading path; mixed local+SMB loads and re-entrant loads.
+  Why the plan missed it: it left concurrent-load behavior as an implementation choice.
+  Fix applied: merged worker results over one channel and kept `already loading` for re-entrancy.
+  Follow-up: none.
+
+D5
+  Cause: plan-gap
+  Evidence: real-server measurement in deviation notes (~0.7 s/file tag reads on Samba share).
+  Why the plan missed it: it assumed 50-file progress ticks would appear quickly enough.
+  Fix applied: announce `loading… <canonical>` immediately when SMB load starts.
+  Follow-up: none.
+
+D6
+  Cause: infeasible
+  Evidence: `src/smb/scan.rs` tag reading; lofty 0.25.4 `read_from` takes `std::fs::File`.
+  Why the plan missed it: it over-generalized lofty's reader API.
+  Fix applied: used `Probe::new(reader).guess_file_type()?.read()`.
+  Follow-up: none.
+
+D7
+  Cause: plan-gap
+  Evidence: real Samba guest login behavior (`/GUEST` accepted; spellings vary).
+  Why the plan missed it: guest-account naming differs across Samba builds.
+  Fix applied: retry guest spellings only for guest mode; never retry configured credentials.
+  Follow-up: none.
+
+D8
+  Cause: plan-gap
+  Evidence: `src/player/real.rs` SMB cache lifecycle.
+  Why the plan missed it: eager cache creation would create temp dirs for sessions that never play SMB tracks.
+  Fix applied: lazily create SMB cache dir on first SMB track; keep stale sweep at startup.
+  Follow-up: none.
+
+D9
+  Cause: convention-conflict
+  Evidence: `src/jellyfin/cache.rs` and `src/smb/cache.rs` temp-dir helpers.
+  Why the plan missed it: it suggested copy/paste where the codebase already had an audit-hardened pattern worth sharing.
+  Fix applied: parameterized existing temp-dir helpers by prefix.
+  Follow-up: none.
+
+D10
+  Cause: plan-gap
+  Evidence: `src/player/mod.rs` / app reload and cache-window rules; Jellyfin-only behaviors were keyed off `is_remote()`.
+  Why the plan missed it: it treated "remote" as one category even though Jellyfin and SMB have different reload/window/bypass rules.
+  Fix applied: kept `is_remote()` broad but added/used `is_jellyfin()` and `is_smb()` for source-specific rules.
+  Follow-up: none.
+
+D11
+  Cause: unclear-instruction
+  Evidence: `src/smb/source.rs` tests and real-server smoke.
+  Why the plan missed it: "fake SMB backend" did not specify an interface boundary.
+  Fix applied: introduced `PositionedFile` trait so tests exercise real `Read`/`Seek` logic.
+  Follow-up: none.
+
+D12
+  Cause: user-decision
+  Evidence: commit `2eeff57` contains step 6 and 7 work.
+  Why the plan missed it: implementation sequencing was adjusted during execution.
+  Fix applied: landed engine/player stream and gapless changes together after validation.
+  Follow-up: none.
+
+D15
+  Cause: infeasible
+  Evidence: spike notes against `smb://hyperion.local`; only guest access available.
+  Why the plan missed it: environment lacked a real password-authenticated SMB account.
+  Fix applied: recorded guest-only real-server verification as a known gap; kept code path unchanged.
+  Follow-up: run a real password-auth SMB smoke when credentials are available.
